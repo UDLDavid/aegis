@@ -96,6 +96,12 @@ record names, else what its harness and model imply — publishes it on the
 session card, and the sidebar draws the gauge that name points at. A session
 whose pool is `none` shows no gauge, because aegis reads no account for it.
 
+The exception is a Command Code connection. aegis reads the agent's
+`api_key_file:` and asks that account for its 5-hour and weekly windows, and
+shows them in the Fleet like any other pool, even when the agent's pool is
+`none`. Name the pool `commandcode` to draw the same windows beside the
+session too.
+
 A limit cools the pool it names, not the harness: Go's limit holds new Go work
 and leaves Claude's models alone, and a model that fell on one endpoint does not
 hold another endpoint's. `quota:` notices follow the same pool, so a session on

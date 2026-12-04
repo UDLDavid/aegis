@@ -135,6 +135,7 @@ from .workflow_ops import register_workflow_ops
 from .workflows import Workflows
 from .notice_sources import Item as NoticeItem
 from .quota import Quota
+from .quota.commandcode import key_from_agents
 from .quota_gate import (
     Gate,
     continued,
@@ -577,7 +578,14 @@ class App:
             self.sessions, self.monitors, roots.state_root / "tasks.jsonl", self.config
         )
         self.confirmations = Confirmations()
-        self.quota = Quota(self.publish)
+        self.quota = Quota(
+            self.publish,
+            # Command Code's key belongs to a connection agent in the config,
+            # not to a harness's own credential store.
+            token_readers={
+                "commandcode": lambda: key_from_agents(self.config.current().agents)
+            },
+        )
         self.host = HostSampler(
             self.publish,
             self.channels.subscribers,

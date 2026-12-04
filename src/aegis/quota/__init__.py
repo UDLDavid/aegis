@@ -27,7 +27,7 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -44,13 +44,22 @@ from .core import (
     severity_from,
     window_pace,
 )
+from .commandcode import PROVIDER as COMMANDCODE
 from .cursor import PROVIDER as CURSOR
 from .opencode import PROVIDER as OPENCODE_GO
 from .projection import Projector, half_life
 
 log = logging.getLogger("aegis.quota")
 
-PROVIDERS: tuple[QuotaProvider, ...] = (CLAUDE, OPENCODE_GO, CURSOR)
+PROVIDERS: tuple[QuotaProvider, ...] = (
+    CLAUDE,
+    OPENCODE_GO,
+    CURSOR,
+    COMMANDCODE,
+)
+# A session's recorded pool that names an account aegis reads no gauge for
+# (quota_gate.NONE, repeated here because quota_gate imports this module).
+NO_ACCOUNT = "none"
 TICK_S = 60.0
 Publish = Callable[[str, list[dict]], None]
 
@@ -164,6 +173,7 @@ class Quota:
         publish: Publish,
         *,
         providers: tuple[QuotaProvider, ...] = PROVIDERS,
+        token_readers: Mapping[str, Callable[[], str | None]] | None = None,
         cache: Path | None = None,
         clock: Callable[[], float] = boot_clock,
         wall: Callable[[], float] = time.time,
@@ -173,10 +183,14 @@ class Quota:
         self._wall = wall
         self._clock = clock
         root = cache_dir() if cache is None else cache
+        readers = token_readers or {}
         self.services = {
             p.name: QuotaService(
                 fetch=p.fetch,
-                token_reader=p.read_token,
+                # A provider whose credential lives in the config (a connection
+                # agent's api_key_file) is given its reader by the app, which
+                # holds the config; the module's own reader stays the default.
+                token_reader=readers.get(p.name, p.read_token),
                 clock=clock,
                 poll_s=p.poll_s,
                 cache=root / f"{p.name}.json",
@@ -302,18 +316,26 @@ class Quota:
         meant before Cursor had a gauge. OpenCode stays on its poll. A ``pool``
         other than Claude's (a Claude Code session on another account) skips
         Claude; None says nothing about the pool and keeps the routing by
-        harness alone.
+        harness alone. Command Code is the reverse: only a session whose pool
+        names no account of its own draws on the connection's key, so a Claude
+        turn must not nudge it.
         """
         if self._task is None:
             return
         for p in self._providers:
-            if p.name not in (CLAUDE.name, CURSOR.name):
+            if p.name not in (CLAUDE.name, CURSOR.name, COMMANDCODE.name):
                 continue
             if harness is None and p.name != CLAUDE.name:
                 continue
             if harness is not None and p.harness != harness:
                 continue
             if p.name == CLAUDE.name and pool not in (None, CLAUDE.name):
+                continue
+            if p.name == COMMANDCODE.name and pool not in (
+                None,
+                NO_ACCOUNT,
+                COMMANDCODE.name,
+            ):
                 continue
             t = asyncio.create_task(self._nudge(p))
             self._nudges.add(t)

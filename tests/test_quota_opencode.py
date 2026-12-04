@@ -262,7 +262,12 @@ def test_go_declares_read_key_as_its_inference_key_and_the_others_none():
     from aegis.quota import PROVIDERS
 
     keys = {p.name: p.inference_key for p in PROVIDERS}
-    assert keys == {"opencode-go": read_key, "claude": None, "cursor": None}
+    assert keys == {
+        "opencode-go": read_key,
+        "claude": None,
+        "cursor": None,
+        "commandcode": None,
+    }
 
 
 def test_the_inference_key_is_read_from_the_database(tmp_path, monkeypatch):
