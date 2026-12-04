@@ -97,10 +97,13 @@ session card, and the sidebar draws the gauge that name points at. A session
 whose pool is `none` shows no gauge, because aegis reads no account for it.
 
 The exception is a Command Code connection. aegis reads the agent's
-`api_key_file:` and asks that account for its 5-hour and weekly windows, and
-shows them in the Fleet like any other pool, even when the agent's pool is
-`none`. Name the pool `commandcode` to draw the same windows beside the
-session too.
+`api_key_file:` and asks that account for its monthly, 5-hour and weekly
+windows, and shows them in the Fleet like any other pool, even when the agent's
+pool is `none`. The month's bar needs the plan's credit pool, which the credits
+endpoint does not carry, so aegis reads the active plan from
+`/alpha/billing/subscriptions` and maps it through the vendor CLI's own table;
+a plan that table does not name draws no month. Name the pool `commandcode` to
+draw the same windows beside the session too.
 
 A limit cools the pool it names, not the harness: Go's limit holds new Go work
 and leaves Claude's models alone, and a model that fell on one endpoint does not

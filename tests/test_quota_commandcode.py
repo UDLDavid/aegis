@@ -17,6 +17,8 @@ import pytest
 
 from aegis.quota import Quota
 from aegis.quota.commandcode import (
+    SUBSCRIPTION_URL,
+    URL,
     fetch_usage,
     key_from_agents,
     parse_credits,
@@ -48,6 +50,17 @@ LIVE = {
             "exceeded": False,
             "resetAt": 1796936282117,
         },
+    },
+}
+
+# Captured from the same account's GET on /alpha/billing/subscriptions.
+SUBSCRIPTION = {
+    "success": True,
+    "data": {
+        "planId": "individual-goat",
+        "status": "active",
+        "currentPeriodStart": "2026-12-03T20:57:26.000Z",
+        "currentPeriodEnd": "2027-01-03T20:57:26.000Z",
     },
 }
 
@@ -107,6 +120,65 @@ def test_no_window_limits_is_an_empty_snapshot():
     snap = parse_credits({"credits": {}}, now=0.0)
     assert snap.windows == ()
     assert snap.fetched_at == 0.0
+
+
+def test_parse_reads_the_month_from_the_plan_and_what_remains():
+    snap = parse_credits(LIVE, now=0.0, subscription=SUBSCRIPTION)
+    month = snap.window("monthly")
+    assert month is not None
+    spent = 70 - LIVE["credits"]["monthlyCredits"]
+    assert month.percent == pytest.approx(spent / 70 * 100)
+    assert month.severity == "normal"
+    assert month.resets_at == datetime(2027, 1, 3, 20, 57, 26, tzinfo=timezone.utc)
+    assert month.span_s == 31 * 86400
+
+
+def test_an_inactive_or_unknown_plan_draws_no_month():
+    for plan, status in (
+        ("individual-goat", "canceled"),
+        ("mystery-plan", "active"),
+    ):
+        sub = json.loads(json.dumps(SUBSCRIPTION))
+        sub["data"]["planId"] = plan
+        sub["data"]["status"] = status
+        snap = parse_credits(LIVE, now=0.0, subscription=sub)
+        assert snap.window("monthly") is None
+        assert snap.window("five_hour") is not None
+
+
+def test_purchased_credits_count_towards_the_pool_not_as_spend():
+    payload = json.loads(json.dumps(LIVE))
+    payload["credits"]["purchasedCredits"] = 5.0
+    month = parse_credits(payload, now=0.0, subscription=SUBSCRIPTION).window("monthly")
+    assert month is not None
+    spent = 70 - LIVE["credits"]["monthlyCredits"]
+    assert month.percent == pytest.approx(spent / 75 * 100)
+
+
+def test_fetch_asks_for_the_credits_and_the_subscription():
+    urls: list[str] = []
+
+    def opener(req, timeout=None):
+        urls.append(req.full_url)
+        body = LIVE if req.full_url == URL else SUBSCRIPTION
+        return _Resp(json.dumps(body).encode())
+
+    snap = fetch_usage("cc-key", opener=opener, now=3.0)
+    assert urls == [URL, SUBSCRIPTION_URL]
+    assert snap.window("five_hour") is not None
+    assert snap.window("monthly") is not None
+
+
+def test_a_subscription_failure_still_yields_the_rolling_windows():
+    def opener(req, timeout=None):
+        if req.full_url == SUBSCRIPTION_URL:
+            raise urllib.error.HTTPError("u", 500, "no", {}, None)
+        return _Resp(json.dumps(LIVE).encode())
+
+    snap = fetch_usage("cc-key", opener=opener, now=3.0)
+    assert snap.window("five_hour") is not None
+    assert snap.window("weekly") is not None
+    assert snap.window("monthly") is None
 
 
 def test_fetch_sends_the_key_as_bearer_and_an_honest_user_agent():
