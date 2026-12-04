@@ -1,0 +1,68 @@
+$ uv run pytest -q tests/test_stream.py tests/test_session.py -k "result or cache"
+# with src/aegis/claude/stream.py and src/aegis/session.py at origin/main
+
+..F..FF..                                                                [100%]
+=================================== FAILURES ===================================
+_____________________ test_result_carries_the_turns_usage ______________________
+
+    def test_result_carries_the_turns_usage():
+        """Some endpoints (Command Code) report the prompt cache only here, on the
+        final result, while every assistant line before it says the whole prompt
+        was new."""
+        (ev,) = parse(
+            line(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "usage": {
+                        "input_tokens": 25533,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 768,
+                        "output_tokens": 73,
+                    },
+                }
+            )
+        )
+>       assert ev.usage == Usage(input=25533, cache_creation=0, cache_read=768, output=73)
+               ^^^^^^^^
+E       AttributeError: 'Result' object has no attribute 'usage'
+
+tests/test_stream.py:186: AttributeError
+___________ test_cache_reported_only_in_the_result_fills_the_window ____________
+
+h = <tests.test_session.Harness object at 0x704197ba2900>
+
+    async def test_cache_reported_only_in_the_result_fills_the_window(h):
+        """Command Code's stream: the assistant line sends the whole prompt as
+        input with zero cache, and only the final result names what was read."""
+        h.session._on_line(_assistant(cache_read=0, inp=26301, out=1))
+        h.session._on_line(_result(cache_read=768, inp=25533, out=73))
+>       assert h.session.cache_recent[-1][:2] == [768, 26301]
+E       assert [0, 26301] == [768, 26301]
+E         
+E         At index 0 diff: 0 != 768
+E         Use -v to get more diff
+
+tests/test_session.py:182: AssertionError
+________ test_a_result_counts_its_turn_once_though_messages_preceded_it ________
+
+h = <tests.test_session.Harness object at 0x704197b93110>
+
+    async def test_a_result_counts_its_turn_once_though_messages_preceded_it(h):
+        h.session._on_line(_assistant(cache_read=0, inp=100, out=1))
+        h.session._on_line(_assistant(cache_read=0, inp=110, out=1))
+        h.session._on_line(_result(cache_read=10, inp=200, out=2))
+>       assert [e[:2] for e in h.session.cache_recent] == [[10, 210]]
+E       assert [[0, 100], [0, 110]] == [[10, 210]]
+E         
+E         At index 0 diff: [0, 100] != [10, 210]
+E         Left contains one more item: [0, 110]
+E         Use -v to get more diff
+
+tests/test_session.py:191: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_stream.py::test_result_carries_the_turns_usage - AttributeE...
+FAILED tests/test_session.py::test_cache_reported_only_in_the_result_fills_the_window
+FAILED tests/test_session.py::test_a_result_counts_its_turn_once_though_messages_preceded_it
+3 failed, 6 passed, 46 deselected in 2.31s

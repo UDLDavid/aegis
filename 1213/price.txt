@@ -1,0 +1,7 @@
+$ uv run python - <<PY   # (nightly file fetched from syalia-srl/aegis model-ranking)
+# vendored data/models.json (refreshed 2026-10-30)
+  'deepseek-v4.1-flash' pool='opencode-go' -> provider='opencode-go' -> (0.3, 1.2)
+  'deepseek/deepseek-v4.1-flash' pool='none' -> provider='commandcode' -> None
+# nightly model-ranking file
+  'deepseek-v4.1-flash' pool='opencode-go' -> provider='opencode-go' -> (0.3, 1.2)
+  'deepseek/deepseek-v4.1-flash' pool='none' -> provider='commandcode' -> (0.3, 1.2)

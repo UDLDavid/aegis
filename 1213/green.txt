@@ -1,0 +1,5 @@
+$ uv run pytest -q tests/test_stream.py tests/test_session.py
+# branch fix/cache-usage-from-result (d6dbba74)
+
+.......................................................                  [100%]
+55 passed in 6.59s
