@@ -94,6 +94,17 @@ de `origin/main` y se aplica encima de ellas con `cherry-pick`.
 | --- | --- | --- |
 | `cfd027b4` | el contexto sale del `message_delta`; una línea `assistant` a 0 no lo borra; respaldo con `get_context_usage` (`summary`) | `tests/test_claude_partial.py tests/test_session.py tests/test_control.py` |
 
+### D. La ventana mensual de Command Code — rama `feat/commandcode-month`
+
+Qué se rompe sin esto: `/alpha/billing/credits` publica lo que queda del bono
+mensual pero no su tamaño, así que el medidor solo dibujaba las ventanas de
+5 horas y semanal y el gasto del mes quedaba invisible. Va sobre la serie de
+cuota de Command Code (`44e12fa9`) y la de la caché (`36f27430`).
+
+| commit | qué hace | prueba |
+| --- | --- | --- |
+| `e6121a85` | lee `/alpha/billing/subscriptions`, mapea el plan a su bolsa y añade la barra `monthly` | `tests/test_quota_commandcode.py` |
+
 ## Desplegar
 
 ```bash
