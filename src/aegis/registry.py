@@ -22,6 +22,7 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 
 from .archive import Position, count_workers, page as archive_page
@@ -142,6 +143,7 @@ class Registry(Host):
         self.schedules = None
         self.workflows = None
         self.browsers = None  # browsers.py, set by the app: docked browser panes
+        self.web_for: Callable[[Session], Any] = lambda session: None
         self.quota = None
         self.notices = None  # notices.Notices, set by App
         self.sign_in = None  # signin.core.SignIns, set by App
@@ -189,9 +191,13 @@ class Registry(Host):
         self.group_changed: Callable[[str], None] | None = None
         # The app's start_spec: a spec -> the spec to start (its cascade's
         # first model free now) and the gate it passes.
+        self.model_catalog = None
         self.start_spec = None
         # The app's cascade_next, which cools and picks (Host.cascade_next).
         self.cascade = None
+        # The app's cascade_leg, which picks a later leg when this one is
+        # exhausted (Host.cascade_leg).
+        self.cascade_legs = None
         # Starts the handoff an agent asked for in the turn that just ended
         # (app.start_pending_handoff).
         self.start_pending_handoff = None
@@ -233,6 +239,9 @@ class Registry(Host):
     def mcp_servers(self, session: Session) -> tuple[McpServer, ...]:
         return self.mcp_for(session)
 
+    def web_bridge(self, session: Session):
+        return self.web_for(session)
+
     def cgroup(self, session: Session) -> Path | None:
         return self.cgroups.create(session.log_id) if self.cgroups else None
 
@@ -255,6 +264,11 @@ class Registry(Host):
 
     def turn_ended(self, session: Session) -> None:
         self.event("turn_end", session.log_id, {})
+        if session.cascade_handoff and not session.standing.get("turn_error"):
+            # A restart cut the turn that asked for the fall and it went on to
+            # succeed: nothing was exhausted, so no fall, and the task
+            # completes once with this answer (spec 2026-12-07).
+            session.mark_continued(None)
         if self.feeds is not None:
             self.feeds.turn_ended(session)
         if self.queues is not None:
@@ -305,7 +319,12 @@ class Registry(Host):
         # Only a turn that ended with the model's answer counts: a send that
         # failed reaches here with no Result, so no "ended" at all.
         ended = new.standing.get("ended") or {}
-        if ended.get("how") not in ("reported", "silent", "command") or old.in_turn:
+        # A new session whose own leg is exhausted falls on: its failed turn is
+        # the chain's next link, so the old session is archived as usual
+        # (spec 2026-12-07).
+        if not new.cascade_handoff and (
+            ended.get("how") not in ("reported", "silent", "command") or old.in_turn
+        ):
             self._call_off_handoff(old, new, "its first turn did not finish")
             return
         # The sessions the old one started report to the new one now (#641).
@@ -321,15 +340,33 @@ class Registry(Host):
         session back when the turn failed."""
         if s.continued_by != "pending":
             return
-        if s.standing.get("turn_error"):
+        # A cascade handoff starts after the failed turn that asked for it:
+        # that failure is what exhausted the leg (spec 2026-12-07).
+        cascade = s.cascade_handoff
+        if s.standing.get("turn_error") and not cascade:
             self.call_off_pending(s, "the turn that asked for it failed")
         elif self.start_pending_handoff is not None:
             asyncio.get_running_loop().create_task(self.start_pending_handoff(s))
 
-    def call_off_pending(self, s: Session, why: str) -> None:
-        """A handoff an agent asked for will not start."""
+    def call_off_pending(
+        self, s: Session, why: str, cascade: bool | None = None
+    ) -> None:
+        """A handoff an agent asked for will not start. ``cascade`` says it was
+        a fall when starting it already cleared the pending handoff."""
+        if cascade is None:
+            cascade = s.cascade_handoff
         s.mark_continued(None)
-        s.report({"kind": "handoff_off", "handle": "the new session", "why": why})
+        if cascade:
+            # The leg is exhausted and the fall could not start: say why, and
+            # fail the task that moved with it so it is never lost silently
+            # (spec 2026-12-07).
+            s.report({"kind": "cascade_exhausted", "error": why})
+            if self.queues is not None:
+                self.queues.fail_worker(
+                    s.log_id, f"the cascade could not hand off: {why}"
+                )
+        else:
+            s.report({"kind": "handoff_off", "handle": "the new session", "why": why})
         self._maybe_unquiet(s)
 
     def _call_off_handoff(self, old: Session, new: Session, why: str) -> None:
@@ -339,6 +376,16 @@ class Registry(Host):
         if old.continued_by == new.log_id:
             old.mark_continued(None)
             self.carry(new.log_id, old.log_id)
+            # A cascade's task moved to the new session; it goes back and
+            # fails with the reason, because nothing else will end it. An
+            # ordinary handoff's new session runs no task, so this is a
+            # no-op (spec 2026-12-07).
+            if self.queues is not None and self.queues.move_worker(
+                new.log_id, old.log_id
+            ):
+                self.queues.fail_worker(
+                    old.log_id, f"the cascade's new session did not take over: {why}"
+                )
             old.report({"kind": "handoff_off", "handle": new.handle, "why": why})
             self._maybe_unquiet(old)
 
@@ -520,10 +567,29 @@ class Registry(Host):
         The reason comes from the run (workflows.Workflows.lock)."""
         return None if self.workflows is None else self.workflows.lock(session)
 
+    async def prepare_turn(self, session: Session) -> None:
+        if self.model_catalog is not None:
+            await self.model_catalog.prepare_turn(session)
+
+    async def check_model(self, session: Session, model: str) -> None:
+        if self.model_catalog is not None:
+            await self.model_catalog.refresh()
+            await self.model_catalog.app.who_of_key(
+                session.spec.owner or self.model_catalog.app.user
+            )
+            why = self.model_catalog.restriction(session.spec, model)
+            if why:
+                raise OpError("model_ineligible", why)
+
     def cascade_next(
         self, session: Session, text: str
     ) -> tuple[str | None, float] | None:
         return None if self.cascade is None else self.cascade(session, text)
+
+    def cascade_leg(self, session: Session) -> tuple[int, str] | None:
+        """The later leg a session falls to when its own is exhausted
+        (Host.cascade_leg), or None when there is none."""
+        return None if self.cascade_legs is None else self.cascade_legs(session)
 
     def notice_blocks(self, session: Session, at: str) -> str:
         if not session.spec.notices:
@@ -532,7 +598,13 @@ class Registry(Host):
             # A turn starts: its guard's notice is as of now, not as of the
             # last reading's on_quota (a session spawned since has none).
             self.guard_items(session)
-        blocks = "" if self.notices is None else self.notices.pending(session, at)
+        blocks = (
+            ""
+            if self.notices is None
+            else self.notices.pending(
+                session, at, include_host=session.has_finished_turn
+            )
+        )
         menus = "" if self.know_how is None else self.know_how.pending(session)
         return "\n\n".join(b for b in (blocks, menus) if b)
 
@@ -954,6 +1026,7 @@ class Registry(Host):
             recap_cost_usd=meta.get("recap_cost_usd") or 0.0,
             btw_cost_usd=meta.get("btw_cost_usd") or 0.0,
             last_exit=meta.get("last_exit"),
+            pin_calls=meta.get("pin_calls"),
             restart_continues=meta.get("restart_continues") or 0,
             quota_paused=meta.get("quota_paused"),
             notices_sent=meta.get("notices_sent"),
@@ -968,7 +1041,9 @@ class Registry(Host):
             continued_by=None
             if meta.get("continued_by") == "starting"
             else meta.get("continued_by"),
-            handoff_pending=meta.get("handoff_pending"),
+            handoff_pending=None
+            if meta.get("continued_by") == "starting"
+            else meta.get("handoff_pending"),
             quiet=bool(meta.get("quiet")),
             stay_quiet=bool(meta.get("stay_quiet")),
             autoclose=bool(meta.get("autoclose")),

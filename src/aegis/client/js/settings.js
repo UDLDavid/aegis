@@ -726,10 +726,10 @@ export class Settings {
       ...this.found.map((f) =>
         h(
           "span",
-          { className: f.bin && !f.error ? "set-harness" : "set-harness off" },
+          { className: (f.bin || f.builtin) && !f.error ? "set-harness" : "set-harness off" },
           h("b", { textContent: f.label }),
           " ",
-          f.bin ? (f.error ? "cannot run" : `${f.version.replace(/\s*\(.*\)$/, "")}, ${plural(f.models.length, "model")}`) : "not installed",
+          f.builtin ? this.t("settings.chromeDriver") : f.bin ? (f.error ? "cannot run" : `${f.version.replace(/\s*\(.*\)$/, "")}, ${plural(f.models.length, "model")}`) : "not installed",
           this.versionTag(f),
         ),
       ),
@@ -889,7 +889,7 @@ export class Settings {
   harnessLabel(x) {
     const f = this.found.find((f) => f.harness === x);
     const name = f ? f.label : x;
-    return f && !f.bin ? `${name} (not installed)` : name;
+    return f && !f.bin && !f.builtin ? `${name} (not installed)` : name;
   }
 
   modelOptions(harness) {
@@ -921,6 +921,12 @@ export class Settings {
   // at spawn, the next when one runs out of quota or its provider fails.
   // One model is written model:, two or more models: (config.py).
   cascade(a) {
+    if (a.models && !Array.isArray(a.models)) {
+      const link = document.createElement("a");
+      link.href = "#models";
+      link.textContent = `Free providers: ${a.models.providers.join(", ")} · edit in Models`;
+      return link;
+    }
     let list = a.models?.length ? [...a.models] : a.model ? [a.model] : [];
     const box = h("div", { className: "set-casc" });
     const rows = h("ul");
@@ -931,7 +937,9 @@ export class Settings {
       ev.stopPropagation();
       if (add.value) set([...list, add.value]);
     });
-    const info = (m) => this.modelInfo(a.harness, m);
+    // An entry is a model string or a borrowed engine, {agent}.
+    const name = (m) => (typeof m === "string" ? m : `agent:${m.agent}`);
+    const info = (m) => (typeof m === "string" ? this.modelInfo(a.harness, m) : undefined);
     // Ranked before unranked, then Intelligence Index down, Coding Index
     // breaking ties: negative when p goes first.
     const key = (m) => ((x) => (x?.intelligence == null ? [0, 0, 0] : [1, x.intelligence, x.coding ?? 0]))(info(m));
@@ -945,11 +953,11 @@ export class Settings {
     const set = (next, focus) => {
       list = next;
       a.models = list.length > 1 ? [...list] : [];
-      a.model = list[0] ?? "";
+      a.model = typeof list[0] === "string" ? list[0] : ""; // the server rejects a head that is no model
       this.touch();
       box.draw();
       // The button pressed is gone with its row: the focus follows the model.
-      if (focus) box.querySelector(`li[data-model="${CSS.escape(focus[0])}"] button[data-a=${focus[1]}]:not(:disabled)`)?.focus();
+      if (focus) box.querySelector(`li[data-model="${CSS.escape(name(focus[0]))}"] button[data-a=${focus[1]}]:not(:disabled)`)?.focus();
     };
     box.clear = () => {
       list = [];
@@ -967,7 +975,7 @@ export class Settings {
           const act = (kind, text, words, to) => {
             const b = button(text, null, () => set(to(), [m, kind]), "set-casc-btn");
             b.dataset.a = kind;
-            b.setAttribute("aria-label", `${words} ${m}`);
+            b.setAttribute("aria-label", `${words} ${name(m)}`);
             return b;
           };
           const swap = (j) => () => {
@@ -981,26 +989,27 @@ export class Settings {
           up.disabled = i === 0;
           down.disabled = i === list.length - 1;
           rm.disabled = list.length === 1; // an agent runs at least one model
+          const lender = typeof m === "string" ? null : this.doc.agents.find((y) => y.name === m.agent);
           const li = h(
             "li",
-            { className: until ? "cool" : "", title: x?.label || m },
+            { className: until ? "cool" : "", title: lender === null ? x?.label || m : lender ? lender.harness : "not in agents" },
             h("span", { className: "i", textContent: i + 1 }),
-            h("span", { className: "m", textContent: until ? `${m} · cooling until ${until}` : m }),
-            h("span", { className: x?.intelligence == null ? "sc none" : "sc", textContent: score(x) }),
+            h("span", { className: "m", textContent: lender === null ? (until ? `${m} · cooling until ${until}` : m) : `→ ${m.agent}` }),
+            h("span", { className: lender === null && x?.intelligence != null ? "sc" : "sc none", textContent: lender === null ? score(x) : "agent" }),
             h("span", { className: "mv" }, up, down, rm),
           );
-          li.dataset.model = m;
+          li.dataset.model = name(m);
           return li;
         }),
       );
       add.options = this.modelOptions(a.harness).filter((o) => !list.includes(o.value));
       add.value = "";
-      sort.hidden = list.length < 2;
+      sort.hidden = list.length < 2 || list.some((m) => typeof m !== "string");
       // The first pair out of ranking order, with both scores.
       let w = "";
       for (let i = 0; i < list.length && !w; i++)
         for (let j = i + 1; j < list.length && !w; j++)
-          if (order(list[j], list[i]) < 0) w = `${list[i]} (${score(info(list[i]))}) is above ${list[j]} (${score(info(list[j]))})`;
+          if (typeof list[i] === "string" && typeof list[j] === "string" && order(list[j], list[i]) < 0) w = `${list[i]} (${score(info(list[i]))}) is above ${list[j]} (${score(info(list[j]))})`;
       warn.textContent = w;
       warn.hidden = !w;
       const m = this.models;
@@ -1113,6 +1122,8 @@ export class Settings {
     const casc = this.cascade(a);
     const effort = select("effort", ["", ...v.efforts], a.effort, (x) => (x ? `effort ${x}` : "effort?"));
     const permission = select("permission", ["", ...v.permissions], a.permission, (x) => (x ? `perm ${x}` : "perm?"));
+    const description = h("textarea", { name: "description", className: "set-description", value: a.description || "", rows: 2, placeholder: "When to choose this agent." });
+    description.dataset.key = "agents.*.description";
     const priming = h("textarea", { name: "priming", value: a.priming || "", rows: 4, placeholder: "A system prompt every session of this agent starts with." });
     // The key each control edits, which the coverage test looks for (#527).
     harness.dataset.key = "agents.*.harness";
@@ -1120,7 +1131,7 @@ export class Settings {
     effort.dataset.key = "agents.*.effort";
     permission.dataset.key = "agents.*.permission";
     priming.dataset.key = "agents.*.priming";
-    for (const el of [name, harness, effort, permission, priming]) {
+    for (const el of [name, harness, effort, permission, priming, description]) {
       el.setAttribute("aria-label", `Agent ${el.name}`);
       el.addEventListener("input", () => {
         const was = a.name;
@@ -1173,7 +1184,7 @@ export class Settings {
       this.draw();
     }, "link danger");
     const fold = h("details", { className: "set-priming", open: !!a.priming }, h("summary", { textContent: a.priming ? "Priming" : "Add a priming" }), priming);
-    card.append(name, h("div", { className: "picks" }, harness, effort, permission), casc, h("div", { className: "set-card-foot" }, fold, this.keepFold(a), this.mcpFold(a), this.scopeFold(a), this.quotaFold(a.quota, "agents.*.quota"), this.budgetFold(a), this.connectionFold(a), this.productFold(a), this.exitFold(a), star, del));
+    card.append(name, h("div", { className: "picks" }, harness, effort, permission), casc, description, h("div", { className: "set-card-foot" }, fold, this.keepFold(a), this.mcpFold(a), this.scopeFold(a), this.quotaFold(a.quota, "agents.*.quota"), this.budgetFold(a), this.connectionFold(a), this.productFold(a), this.exitFold(a), star, del));
     if (isDefault) card.classList.add("is-default");
     return card;
   }
@@ -1352,6 +1363,9 @@ export class Settings {
       const row = h("div", { className: "set-queue" });
       row.dataset.row = `queues.${q.name}`;
       const name = h("input", { name: "name", value: q.name, spellcheck: false, placeholder: "queue", className: "set-name" });
+      const description = h("textarea", { name: "description", className: "set-description", value: q.description || "", rows: 2, placeholder: "Which tasks belong on this queue.", "aria-label": "Queue description" });
+      description.dataset.key = "queues.*.description";
+      description.addEventListener("input", () => { q.description = description.value; this.touch(); });
       const agent = select("agent", names, q.agent);
       // Blank: left out, which reads as 1. Priority 0 pauses the queue.
       const priority = h("input", { name: "priority", type: "number", min: 0, value: q.priority ?? "", placeholder: "1", className: "pick set-limit" });
@@ -1379,6 +1393,7 @@ export class Settings {
         this.draw();
       }, "link danger");
       row.append(h("div", { className: "set-queue-line" }, name, h("span", { textContent: "runs" }), agent, h("span", { textContent: "at priority" }), priority, quiet, del));
+      row.append(description);
       const guard = this.quotaFold(q.quota, "queues.*.quota queues.*.max_pending", q.max_pending);
       if (guard) row.append(guard);
       return row;
@@ -1590,6 +1605,21 @@ export class Settings {
     } else if (f.kind === "bool") {
       el = select(k, ["", "true", "false"], k in s ? String(s[k]) : "", (x) => x || `default, ${f.default}`);
       el.addEventListener("input", () => set(el.value ? el.value === "true" : undefined));
+    } else if (f.kind === "json") {
+      const value = s[k];
+      el = h("textarea", { rows: 5, value: typeof value === "string" ? value : JSON.stringify(value ?? f.default, null, 2), spellcheck: false, className: "pick set-cmd" });
+      el.addEventListener("input", () => {
+        const raw = el.value.trim();
+        if (!raw) return set(undefined);
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          // Keep invalid input so config.write can mark the block without saving.
+          return set(raw);
+        }
+        set(parsed);
+      });
     } else {
       const number = (f.kind === "int" || f.kind === "number") && !f.off;
       el = h("input", { type: number ? "number" : "text", step: "any", value: shown(s[k]), placeholder: shown(f.default), spellcheck: false, className: f.kind === "list" || f.kind === "text" ? "pick set-cmd" : "pick set-num" });

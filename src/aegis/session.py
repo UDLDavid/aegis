@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from . import file_lock_native, file_lock_trace, file_locks
 from . import attachments, cache, harness_versions, launch as launching, restarts
 from . import layout as canvas
 from .artifacts import ArtifactError, Board
@@ -59,6 +60,7 @@ from .claude.stream import (
     Result,
     Title,
     ToolCall,
+    ToolOutput,
 )
 from .harness import CONTAINS, Launch, Process, harness_for, isolated_dirs
 from .meta import MetaStore
@@ -149,6 +151,10 @@ class Host:
         OpError when one cannot be given, which refuses the start."""
         return ()
 
+    def web_bridge(self, session: "Session"):
+        """The host's private Chrome transport for a web harness, if configured."""
+        return None
+
     async def admit_resume(self, session: "Session") -> None:
         """Ask the host policy before a stopped session's process starts again
         (#959); raises policy.Refused to keep it stopped."""
@@ -185,6 +191,12 @@ class Host:
     def catalog_ready(self, session: "Session", catalog: Catalog) -> None:
         """A process answered ``initialize``: its cwd's commands and models."""
 
+    async def prepare_turn(self, session: "Session") -> None:
+        """Refresh and enforce a dynamic session's model eligibility."""
+
+    async def check_model(self, session: "Session", model: str) -> None:
+        """Validate a model change against the session's model selector."""
+
     def quota_hold(self, session: "Session") -> str | None:
         """Why the session's owner may not start a turn now (quota_gate.py),
         or None when it may."""
@@ -211,6 +223,11 @@ class Host:
         """A turn of a cascade failed with ``text`` (cascade.py): None when it
         stays; else the model it falls to, None when none is left, and the
         time the failed model cools until."""
+        return None
+
+    def cascade_leg(self, session: "Session") -> tuple[int, str] | None:
+        """A cascade's current leg is exhausted: the first later leg with a
+        model free now, as (index into spec.fallbacks, model), or None."""
         return None
 
     def notice_blocks(self, session: "Session", at: str) -> str:
@@ -298,6 +315,46 @@ class Connection:
 
 
 @dataclass(frozen=True)
+class Leg:
+    """One engine of a cascade after the first: the agent that lends it, its
+    harness, models, connection and pool (spec 2026-12-07)."""
+
+    agent: str
+    harness: str
+    models: tuple[str, ...]
+    connection: Connection | None = None
+    pool: str | None = None
+    keep_harness_tools: tuple[str, ...] = ()
+
+    def record(self) -> dict:
+        d: dict = {
+            "agent": self.agent,
+            "harness": self.harness,
+            "models": list(self.models),
+        }
+        if self.connection:
+            d["connection"] = self.connection.record()
+        if self.pool:
+            d["pool"] = self.pool
+        if self.keep_harness_tools:
+            d["keep_harness_tools"] = list(self.keep_harness_tools)
+        return d
+
+    @classmethod
+    def from_record(cls, d: Any) -> "Leg | None":
+        if not isinstance(d, dict) or not d.get("harness") or not d.get("models"):
+            return None
+        return cls(
+            agent=str(d.get("agent") or ""),
+            harness=str(d["harness"]),
+            models=tuple(str(m) for m in d["models"]),
+            connection=Connection.from_record(d.get("connection")),
+            pool=d.get("pool") or None,
+            keep_harness_tools=tuple(d.get("keep_harness_tools") or ()),
+        )
+
+
+@dataclass(frozen=True)
 class SpawnSpec:
     """What a session's process runs with, fixed at spawn and recorded in the
     spawn record and the meta. A resume reads it from there, never from
@@ -337,6 +394,10 @@ class SpawnSpec:
     # model; () otherwise. Fixed at spawn: the position in use is the index
     # of ``model`` in it.
     cascade: tuple[str, ...] = ()
+    # The legs after the current one (spec 2026-12-07): each borrows another
+    # agent's engine once the current leg's models are exhausted. Empty for a
+    # plain models: list, so its record is what it was before.
+    fallbacks: tuple[Leg, ...] = ()
     # The pool this session draws on when it names one (quota_gate.pool_of):
     # a quota provider's name, or "none" for an account aegis reads no gauge
     # for. None derives it from harness and model, as every record from
@@ -367,6 +428,8 @@ class SpawnSpec:
     # parent: a queue worker's enqueuer. spawned_by would make the worker a
     # child in the tree.
     started_by: str | None = None
+    model_selector: dict = dataclasses.field(default_factory=dict)
+    models_observed_at: float | None = None
 
     def record(self) -> dict:
         """The fields a spawn record and a meta carry."""
@@ -394,8 +457,13 @@ class SpawnSpec:
             d["continues"] = self.continues
         if self.keep_harness_tools:
             d["keep_harness_tools"] = list(self.keep_harness_tools)
+        if self.model_selector:
+            d["model_selector"] = dict(self.model_selector)
+            d["models_observed_at"] = self.models_observed_at
         if self.cascade:
             d["cascade"] = list(self.cascade)
+        if self.fallbacks:
+            d["fallbacks"] = [leg.record() for leg in self.fallbacks]
         if self.pool:
             d["pool"] = self.pool
         if self.connection:
@@ -433,14 +501,38 @@ class SpawnSpec:
             continues=d.get("continues"),
             keep_harness_tools=tuple(d.get("keep_harness_tools") or ()),
             cascade=_cascade_of(d.get("cascade")),
+            fallbacks=tuple(
+                leg for x in d.get("fallbacks") or () if (leg := Leg.from_record(x))
+            ),
             pool=d.get("pool") or None,
             connection=Connection.from_record(d.get("connection")),
+            model_selector=dict(d.get("model_selector") or {}),
+            models_observed_at=d.get("models_observed_at"),
             knowledge_native=bool(d.get("knowledge_native")),
             tags=dict(d.get("tags") or {}),
             **{k: bool(d.get(k, default)) for k, default in SWITCHES.items()},
             scope=Scope.from_record(d.get("scope")),
             started_by=d.get("started_by"),
         )
+
+    def on_leg(self, i: int, model: str | None = None) -> "SpawnSpec":
+        """This spec moved onto its i-th fallback: that leg's engine and
+        models, the legs after it, and this spec's role."""
+        leg = self.fallbacks[i]
+        return dataclasses.replace(
+            self,
+            harness=leg.harness,
+            model=model or leg.models[0],
+            cascade=leg.models,
+            connection=leg.connection,
+            pool=leg.pool,
+            keep_harness_tools=leg.keep_harness_tools,
+            fallbacks=self.fallbacks[i + 1 :],
+        )
+
+    def leg_specs(self) -> tuple["SpawnSpec", ...]:
+        """This spec, then the spec on each of its fallbacks, in order."""
+        return (self, *(self.on_leg(i) for i in range(len(self.fallbacks))))
 
 
 class Session:
@@ -484,6 +576,7 @@ class Session:
         recap_cost_usd: float = 0.0,
         btw_cost_usd: float = 0.0,
         last_exit: dict | None = None,
+        pin_calls: list[str] | None = None,
         restart_continues: int = 0,
         quota_paused: str | None = None,
         notices_sent: dict[str, str] | None = None,
@@ -531,6 +624,8 @@ class Session:
         self.harness = harness_for(
             spec.harness, claude_bin, opencode_bin, codex_bin, cursor_bin
         )
+        if self.harness.src == "web":
+            self.spec = dataclasses.replace(spec, notices=False)
         self._publish = publish
         self._metas = metas
         self._interrupt_timeout = interrupt_timeout
@@ -549,11 +644,13 @@ class Session:
         # Inbox messages waiting for this session's turn to end.
         self.held: list[dict] = list(held or [])
         self._flushing = False
+        self._flushing_durable: list[dict] = []
         # Whether a person's message began the current turn (a typed send, or
         # a / line such as /remember), not an agent's, a queue's or aegis's
         # delivery: memory_save honours asked only then (knowledge_ops.py).
         # In memory only; a restart starts with it off.
         self.person_turn = False
+        self._finished_first_turn: bool | None = None
         # One start at a time: an OpenCode start takes seconds, and two sends
         # in that window must not start two children.
         self._starting = asyncio.Lock()
@@ -562,6 +659,9 @@ class Session:
         # Claude's own tasks started and not yet notified (Bash, background).
         self.open_tasks: set[str] = set()
         self.timers: set[str] = set()  # TIMER_TOOLS this process called (park.py)
+        # Why the last turn failed (an API error, not an interrupt), or None:
+        # a queue fails its worker's task on it rather than completing it.
+        self.turn_failed: str | None = None
         self.worker = worker
         # No tab until its turn ends (#386); a card in the Fleet meanwhile.
         self.quiet = quiet
@@ -648,6 +748,13 @@ class Session:
         # The current process's catalog; None as a result when it did not answer.
         self.catalog_task: asyncio.Task[Catalog | None] | None = None
         self.artifacts = Board(self)
+        self._native_shells: file_lock_native.NativeShells | None = None
+        self._pin_calls = list(pin_calls or ())
+        self._file_lock_scan: asyncio.Task[None] | None = None
+        self._file_lock_dirty = False
+        self._file_lock_turn_finishing = False
+        self._file_lock_admission = file_locks.Admission()
+        self._file_lock_notices: list[str] = []
         # The harness version the last untested notice, or a person's "start
         # once", covered (harness_versions.py): a relaunch on it says nothing
         # again. "?" for a version that could not be read. In the meta.
@@ -702,7 +809,7 @@ class Session:
             "context_tokens": self.context_tokens,
             "context_window": self.context_window,
             "activity": self.activity,
-            "held": self.held,
+            "held": self._flushing_durable + self.held,
             "worker": self.worker,
             "schedule": self.schedule,
             "workflow": self.workflow,
@@ -714,6 +821,7 @@ class Session:
             "pid": self.pid,
             "pid_started": self._pid_started if self._proc else None,
             "last_exit": self.last_exit,
+            "pin_calls": self._pin_calls,
             "restart_continues": self.restart_continues,
             "quota_paused": self.quota_paused,
             "notices_sent": self.notices_sent,
@@ -747,6 +855,16 @@ class Session:
         out: dict = {"models": list(c), "at": at}
         if self.cascade_exhausted:
             out["exhausted"] = True
+        if self.spec.fallbacks:
+            out["next"] = [
+                {
+                    "agent": leg.agent,
+                    "harness": leg.harness,
+                    "pool": leg.pool,
+                    "models": list(leg.models),
+                }
+                for leg in self.spec.fallbacks
+            ]
         return out
 
     def group_key(self) -> str | None:
@@ -814,9 +932,27 @@ class Session:
         self._set(continued_by="pending", handoff_pending=params)
 
     @property
+    def cascade_handoff(self) -> bool:
+        """A cascade's fall is pending: the failed turn must not complete a
+        queue task, the new session takes it over (spec 2026-12-07). Read from
+        the pending handoff, which the meta keeps, so it survives a restart."""
+        return (
+            self.continued_by in ("pending", "starting")
+            and isinstance(self.handoff_pending, dict)
+            and "cascade" in self.handoff_pending
+        )
+
+    @property
     def in_turn(self) -> bool:
         """Mid-turn, or starting one to deliver held messages."""
         return self.status == "working" or self._flushing
+
+    @property
+    def has_finished_turn(self) -> bool:
+        """Whether the session is past its first turn, including after resume."""
+        if self._finished_first_turn is None:
+            self._finished_first_turn = self.fold().standing["ended"] is not None
+        return self._finished_first_turn
 
     @property
     def state_root(self) -> Path:
@@ -919,7 +1055,13 @@ class Session:
             if not self.running:
                 await self._start_process()
 
+    @property
+    def pin_limit(self) -> bool:
+        return len(self._pin_calls) >= 3
+
     async def _start_process(self) -> None:
+        if self.pin_limit:
+            raise OpError("lock_strike_limit", file_lock_native.LIMIT_MESSAGE)
         self._generation += 1
         generation = self._generation
 
@@ -927,6 +1069,8 @@ class Session:
             if generation == self._generation:
                 self._on_exit(code, tail)
 
+        if self.spec.model_selector:
+            await self._host.prepare_turn(self)
         await self._check_version()
         resume = self.resume_id
         if self.admitted:
@@ -972,6 +1116,23 @@ class Session:
             attachments.ensure_inbox, self.state_root, self.log_id
         )
         self.exit_via = launching.resolve_via(self.spec.agent)
+        native = None
+        if (
+            self.harness.name in {"claude-code", "codex", "opencode"}
+            and self.spec.permission == "full"
+            and self.spec.harness_tools
+            and (tracer := await asyncio.to_thread(file_lock_trace.executable))
+        ):
+            native = file_lock_native.NativeShells(self, tracer)
+            try:
+                await native.start()
+            except OSError:
+                native.close()
+                native = None
+                log.exception(
+                    "%s: could not start the file lock invocation listener", self.handle
+                )
+        self._native_shells = native
         try:
             proc = self.harness.process(
                 Launch(
@@ -992,10 +1153,24 @@ class Session:
                     log_id=self.log_id,
                     keep_harness_tools=self.spec.keep_harness_tools,
                     knowledge_native=self.spec.knowledge_native,
-                    env=self.host_env,
+                    env={
+                        **self.host_env,
+                        **(
+                            {file_lock_native.SOCKET_ENV: str(native.path)}
+                            if native and self.harness.name == "codex"
+                            else {}
+                        ),
+                    },
                     extra_mcp=extra_mcp,
                     harness_tools=self.spec.harness_tools,
                     home=home,
+                    pin_hook=native.claude_hook
+                    if native and self.harness.name == "claude-code"
+                    else None,
+                    pin_plugin=native.opencode_plugin()
+                    if native and self.harness.name == "opencode"
+                    else None,
+                    web=self._host.web_bridge(self),
                     connection=self.spec.connection,
                     pool=self.spec.pool,
                 )
@@ -1011,9 +1186,15 @@ class Session:
         # Before the start: a harness can speak while it starts (OpenCode's
         # session.created), and a line read while stopping is dropped.
         self._stopping = False
-        await proc.start()
+        try:
+            await proc.start()
+        except BaseException:
+            self._close_native_shells()
+            raise
         self._proc = proc
         self._pid_started = restarts.started_at(proc.pid) if proc.pid else None
+        if native is not None and proc.pid is not None:
+            native.root = (proc.pid, self._pid_started)
         self.last_exit = None
         self.catalog_task = asyncio.create_task(self._fetch_catalog(proc))
         self.open_tasks.clear()
@@ -1101,6 +1282,8 @@ class Session:
         change through a control request first; the spec, which the next
         ``--resume`` is built from, takes only what applied, and a refusal is
         raised after that is recorded."""
+        if model and self.spec.model_selector:
+            await self._host.check_model(self, model)
         proc = self._proc if self.running else None
         when = (
             "on_resume"
@@ -1161,6 +1344,8 @@ class Session:
         through_lock: bool = False,
         urgent: bool = False,
         by_person: bool = False,
+        realtime: dict | None = None,
+        durable: bool = False,
     ) -> Literal["sent", "held", "steered"]:
         """An inbox message. Idle or stopped: sent now (a stopped session is
         resumed to receive it). Mid-turn: held, and sent with any others when
@@ -1175,17 +1360,47 @@ class Session:
         if not through_lock:
             self.check_lock()
             self.check_handed_off()
-        msg = {"header": header, "body": body, "ts": time.time()}
+        if durable:
+            # This producer uses a stable header as its delivery key. A crash
+            # between inbox delivery and the producer checkpoint can replay it.
+            if self._inbox_received(header):
+                return "sent"
+            if any(m["header"] == header for m in self._flushing_durable):
+                return "held"
+            if not any(m["header"] == header for m in self.held):
+                self._hold(
+                    {"header": header, "body": body, "ts": time.time(), "durable": True}
+                )
+            if (
+                self.in_turn
+                or self._host.quota_hold(self) is not None
+                or self._host.refuse_hold(self) is not None
+            ):
+                return "held"
+            await self._flush_held()
+            return "sent"
+        raw: dict = {"header": header, "body": body, "ts": time.time()}
+        if realtime is not None:
+            raw["realtime"] = realtime
         if by_person:
-            msg["by_person"] = True
-        if not (msg := self._quiet(msg)):
+            raw["by_person"] = True
+        if not (msg := self._quiet(raw)):
             return "sent"  # aegis's own news, which a product agent never gets
-        if urgent and self.status == "working" and self.harness.steers_mid_turn:
+        earlier_voice = realtime is not None and any(
+            (m.get("realtime") or {}).get("id") == realtime["id"] for m in self.held
+        )
+        if (
+            urgent
+            and self.status == "working"
+            and self.harness.steers_mid_turn
+            and not earlier_voice
+            and (realtime is None or not self._flushing)
+        ):
             # Steered in as a person's mid-turn message is: a user message at
             # the next tool boundary (Claude Code) or a turn/steer (Codex).
-            await self._send(_inbox_text([msg]), steered=True, by_person=by_person)
+            await self._send_inbox([msg], steered=True, by_person=by_person)
             return "steered"
-        if self.status == "working" or self._flushing:
+        if self.status == "working" or self._flushing or earlier_voice:
             self._hold(msg)
             return "held"
         if self._host.quota_hold(self) is not None or (
@@ -1193,14 +1408,36 @@ class Session:
         ):
             self._hold(msg | {"held_for": "quota"})
             return "held"
-        await self._send(_inbox_text([msg]), by_person=by_person)
+        await self._send_inbox([msg], by_person=by_person)
         return "sent"
 
     def _hold(self, msg: dict) -> None:
         self.held.append(msg)
-        self._metas.write_soon(self.log_id, self.meta)
+        if voice := msg.get("realtime"):
+            # Put the row where the block arrived, even if another harness
+            # turn still has to end before the session can hear it.
+            self._metas.write(self.meta())
+            self._record({"kind": "realtime_held", "realtime": voice, "ts": msg["ts"]})
+        elif msg.get("durable"):
+            try:
+                self._metas.write(self.meta())
+            except OSError:
+                self.held.pop()
+                raise
+        else:
+            self._metas.write_soon(self.log_id, self.meta)
         self._publish_now()
         self._host.status_changed(self)
+
+    def _inbox_received(self, header: str) -> bool:
+        # Older queue attempts used the time of each attempt in the header.
+        key = header.removeprefix("> from ").rsplit(" · ", 1)[0]
+        return any(
+            row["kind"] == "inbox"
+            and row["status"] == "ok"
+            and row["title"].rsplit(" · ", 1)[0] == key
+            for row in self.entries()
+        )
 
     def _quiet(self, msg: dict) -> dict | None:
         """``msg`` as a session with notices off gets it (#983): aegis's own
@@ -1216,22 +1453,47 @@ class Session:
         """Send what is held in one turn; ``keep``, the messages that stay
         held (a refusing guard's wakes, when a person's message goes)."""
         self._flushing = True
-        batch = [m for m in map(self._quiet, self.held) if m]
+        batch = [
+            m
+            for m in map(self._quiet, self.held)
+            if m and not (m.get("durable") and self._inbox_received(m["header"]))
+        ]
+        self._flushing_durable = [m for m in batch if m.get("durable")]
         self.held = list(keep or [])
         try:
             if batch:
                 # Before the send gathers notices: the "held" warning ends here.
                 self._host.status_changed(self)
-                await self._send(
-                    _inbox_text(batch),
-                    by_person=any(m.get("by_person") for m in batch),
+                await self._send_inbox(
+                    batch, by_person=any(m.get("by_person") for m in batch)
                 )
+        except BaseException:
+            self.held[:0] = self._flushing_durable
+            raise
         finally:
+            durable = bool(self._flushing_durable)
+            self._flushing_durable = []
             self._flushing = False
+            if durable:
+                self._metas.write(self.meta())
             if batch and not self.busy:
                 # The turn the send started ended before it returned, and its
                 # end found the session busy flushing (#536).
                 self._host.flush_ended(self)
+
+    async def _send_inbox(
+        self, batch: list[dict], *, steered: bool = False, by_person: bool = False
+    ) -> None:
+        structured = any("realtime" in m or m.get("durable") for m in batch)
+        await self._send(
+            _inbox_text(batch),
+            typed=next(
+                (m["realtime"]["text"] for m in batch if m.get("realtime")), None
+            ),
+            steered=steered,
+            by_person=by_person,
+            inbox=batch if structured else None,
+        )
 
     @property
     def inbox(self) -> Path:
@@ -1269,7 +1531,10 @@ class Session:
         *,
         steered: bool = False,
         by_person: bool = False,
+        inbox: list[dict] | None = None,
     ) -> None:
+        if self.spec.model_selector:
+            await self._host.prepare_turn(self)
         await self.ensure_running()
         assert self._proc is not None
         if not self.title and not text.startswith("/"):
@@ -1288,7 +1553,28 @@ class Session:
             ]
             if extra := "\n\n".join(b for b in blocks if b):
                 text = f"{text}\n\n{extra}"
+        if not steered:
+            if self._file_lock_scan is not None:
+                await self._file_lock_scan
+            cwd = self.spec.cwd.resolve()
+            self._file_lock_admission = (
+                await asyncio.to_thread(file_locks.admit, cwd)
+                if file_locks.has_pins(cwd)
+                else file_locks.Admission()
+            )
+            if self._native_shells is not None:
+                self._native_shells.enable(bool(self._file_lock_admission.members))
+            if self._file_lock_admission.conflicts:
+                paths = ", ".join(self._file_lock_admission.conflicts)
+                self._file_lock_notices.append(
+                    f"Existing file lock divergence preserved: {paths}."
+                )
+            if self._file_lock_notices:
+                text += "\n\n" + "\n".join(self._file_lock_notices)
+                self._file_lock_notices.clear()
         record: dict = {"kind": "send", "text": text}
+        if inbox:
+            record["inbox"] = inbox
         if attached:
             record |= {"typed": typed or "", "files": attached}
         if steered:
@@ -1387,16 +1673,26 @@ class Session:
         self._metas.write(self.meta())
 
     # -- internals ---------------------------------------------------------
+    def _close_native_shells(self) -> None:
+        listener, self._native_shells = self._native_shells, None
+        if listener is not None:
+            listener.close()
+
     async def _end_process(self) -> None:
         if self._interrupt_timer:
             self._interrupt_timer.cancel()
         if self.catalog_task is not None and not self.catalog_task.done():
             self.catalog_task.cancel()
+        if self._native_shells is not None:
+            self._native_shells.stop()
         proc, self._proc = self._proc, None
-        if proc is not None:
-            self._stopping = True
-            await proc.terminate()
-            self._host.released(self)
+        try:
+            if proc is not None:
+                self._stopping = True
+                await proc.terminate()
+                self._host.released(self)
+        finally:
+            self._close_native_shells()
 
     async def _interrupt_deadline(self) -> None:
         await asyncio.sleep(self._interrupt_timeout)
@@ -1580,7 +1876,7 @@ class Session:
             log.exception("%s: a line from the harness was dropped", self.handle)
 
     def _take_line(self, line: str) -> None:
-        if self._stopping:
+        if self._stopping or self.pin_limit:
             return
         fold = self.fold()
         events = fold.parse(self.harness.src, line)
@@ -1602,6 +1898,8 @@ class Session:
             )
             return
         self._record({"src": self.harness.src, "line": line}, events)
+        if any(isinstance(ev, (ToolOutput, Result)) for ev in events):
+            self._schedule_file_lock_reconciliation()
         changes: dict[str, object] = {}
         tasks = len(self.open_tasks)
         recent, tools, compactions = (
@@ -1678,7 +1976,12 @@ class Session:
                 if self._interrupt_timer:
                     self._interrupt_timer.cancel()
                 falling = self._cascade(ev, interrupting)
-                if not falling:
+                self.turn_failed = (
+                    (ev.error_text or ev.subtype or "error")
+                    if ev.is_error and not interrupting
+                    else None
+                )
+                if not falling and not self._file_lock_admission.roots:
                     changes["status"] = "idle"
                 if not ev.is_error:
                     changes["restart_continues"] = 0
@@ -1712,7 +2015,11 @@ class Session:
         if any(isinstance(ev, Result) for ev in events) and not falling:
             if not self.context_tokens:
                 asyncio.get_running_loop().create_task(self._ask_context())
-            self._turn_over()
+            if self._file_lock_admission.roots:
+                self._file_lock_turn_finishing = True
+                asyncio.create_task(self._finish_reconciled_turn(self._proc))
+            else:
+                self._turn_over()
 
     async def _ask_context(self) -> None:
         """A turn ended with no context on the card: the endpoint reported no
@@ -1727,6 +2034,82 @@ class Session:
             return
         if total and not self.context_tokens:
             self._set(context_tokens=total)
+
+    async def _finish_reconciled_turn(self, proc: Process | None) -> None:
+        try:
+            if self._file_lock_scan is not None:
+                await self._file_lock_scan
+        finally:
+            self._file_lock_turn_finishing = False
+        if proc is self._proc and not self._stopping and not self.archived:
+            self._set(status="idle")
+            self._turn_over()
+
+    async def _native_pin_result(
+        self, call: str, admission: file_locks.Admission, writes: list[str]
+    ) -> str:
+        # The listener issues this after the traced child has exited, before
+        # the tool returns to the model. A tool ID only deduplicates evidence.
+        if self._file_lock_admission is not admission or self.archived:
+            return ""
+        if self.pin_limit:
+            return file_lock_native.LIMIT_MESSAGE
+        if not writes or call in self._pin_calls:
+            return ""
+        writes = await asyncio.to_thread(file_locks.active_writes, admission, writes)
+        if not writes:
+            return ""
+        await asyncio.to_thread(file_locks.reconcile, admission)
+        if self.pin_limit or call in self._pin_calls:
+            return ""
+        self._pin_calls.append(call)
+        notice = f"File lock strike {len(self._pin_calls)}/3. Traced writes: {', '.join(writes)}."
+        if self.pin_limit:
+            notice += f" {file_lock_native.LIMIT_MESSAGE}"
+        self._metas.write(self.meta())
+        self._record({"kind": "file_lock_conflict", "text": notice, "call": call})
+        if self.pin_limit:
+            asyncio.create_task(self._stop_for_file_locks())
+        return notice
+
+    async def _stop_for_file_locks(self) -> None:
+        await self._end_process()
+        self.open_tasks.clear()
+        self.turn_failed = file_lock_native.LIMIT_MESSAGE
+        self._set(status="asleep", asleep_why="file_lock_strikes")
+        self._host.exited(self, 126, [self.turn_failed])
+
+    def _schedule_file_lock_reconciliation(self) -> None:
+        if not self._file_lock_admission.roots:
+            return
+        self._file_lock_dirty = True
+        if self._file_lock_scan is None or self._file_lock_scan.done():
+            self._file_lock_scan = asyncio.create_task(self._reconcile_file_locks())
+
+    async def _reconcile_file_locks(self) -> None:
+        while self._file_lock_dirty:
+            self._file_lock_dirty = False
+            try:
+                events = await asyncio.to_thread(
+                    file_locks.reconcile, self._file_lock_admission
+                )
+            except (OSError, ValueError, OpError) as e:
+                log.warning("%s: could not reconcile file locks: %s", self.handle, e)
+                return
+            if events and not self.archived:
+                notice = (
+                    f"File lock reconciliation: {'; '.join(events)}. Writer unknown."
+                )
+                self._record({"kind": "file_lock_conflict", "text": notice})
+                if (
+                    self.status == "working"
+                    and not self._file_lock_turn_finishing
+                    and self.harness.steers_notices
+                    and self._proc is not None
+                ):
+                    await self._steer(notice)
+                else:
+                    self._file_lock_notices.append(notice)
 
     def _steer_owed(self) -> None:
         """What the session is owed goes into the running turn: this tool
@@ -1758,6 +2141,7 @@ class Session:
         """A turn ended: send what it held, unless the gate says no new turn.
         A guard that refuses wakes lets a person's messages go alone: the
         rest wait, in their order, for it to open."""
+        self._finished_first_turn = True
         refused = bool(self.held) and self._host.refuse_hold(self) is not None
         person = [m for m in self.held if m.get("by_person")]
         if self.held and self._host.quota_hold(self) is None and refused and person:
@@ -1789,6 +2173,28 @@ class Session:
             return False  # an error that stays: the turn ends as before
         to, until = answer
         if to is None:
+            leg = self._host.cascade_leg(self)
+            # A handoff the agent asked for in this turn is not ours to
+            # replace: the leg is exhausted as it was before falling.
+            if leg is not None and self.continued_by != "pending":
+                i, to = leg
+                dest = self.spec.fallbacks[i]
+                self._record(
+                    {
+                        "kind": "cascade_handoff",
+                        "from": model,
+                        "harness": self.spec.harness,
+                        "to_agent": dest.agent,
+                        "to_harness": dest.harness,
+                        "to": to,
+                        "error": error,
+                        "until": until,
+                    }
+                )
+                self.mark_handoff_pending(
+                    {"cascade": {"leg": i, "model": to, "error": error}}
+                )
+                return False  # the turn ends failed; the handoff starts after it
             self.cascade_exhausted = True
             self._record({"kind": "cascade_exhausted", "error": error})
             return False
@@ -1845,8 +2251,12 @@ class Session:
         return self._fall_to
 
     def _on_exit(self, code: int, stderr_tail: list[str]) -> None:
+        self._schedule_file_lock_reconciliation()
         if self._stopping:
             return
+        if self.pin_limit:
+            return  # the strike supervisor reports the terminal reason
+        self._close_native_shells()
         self._proc = None
         self._host.released(self)
         self.open_tasks.clear()

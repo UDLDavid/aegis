@@ -105,6 +105,23 @@ cuota de Command Code (`44e12fa9`) y la de la caché (`36f27430`).
 | --- | --- | --- |
 | `e6121a85` | lee `/alpha/billing/subscriptions`, mapea el plan a su bolsa y añade la barra `monthly` | `tests/test_quota_commandcode.py` |
 
+### E. Cascada entre motores — rama `cascade-cross-harness`, PR #1225
+
+Qué se rompe sin esto: una cascada `models:` no sale del motor del agente, así
+que un agente no puede empezar en la cuenta de Claude y caer a Command Code u
+OpenCode Go cuando Claude se agota. Con esto, una entrada `- agent: X` presta el
+motor de X (harness, modelos, conexión y pool) y la sesión cae con un handoff a
+una sesión nueva en ese motor. Va apilada sobre `pool-connection` (#1115) y trae
+`main` de upstream hasta `e330c4c8`; se une a `udl/deploy` con un merge
+(`udl-2026.12.09`). Conflictos de esa unión: `quota/__init__.py` (Command Code y
+Codex en `PROVIDERS`), `quota_gate.py` (docstring) y `session.py` (la consulta
+de contexto de la serie C junto al cierre de turno con bloqueos de ficheros), y
+el test de claves de inferencia, que ahora incluye `codex`. Prueba:
+`tests/test_cascade*.py tests/test_quota_*.py`. Fallos conocidos de esta
+máquina: los tests de navegador (sin Chromium) y
+`test_config_ops.py::test_doctor_detect_and_propose` (detecta los harnesses web
+instalados).
+
 ## Desplegar
 
 ```bash

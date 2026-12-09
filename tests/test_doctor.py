@@ -173,9 +173,10 @@ async def test_legacy_state_is_an_error_and_the_doctor_writes_nothing(
 async def test_detect_finds_both_fakes_with_their_models(
     tmp_path, fake_claude, fake_opencode
 ):
-    claude, opencode, codex, cursor, _pi = await detect(
+    claude, opencode, codex, cursor, _pi, *web = await detect(
         tmp_path, bins(fake_claude, fake_opencode)
     )
+    assert len(web) == 4 and all(f.wire()["builtin"] for f in web)
     assert codex.error == "codex-not-installed is not on PATH"
     assert cursor.error == "cursor-not-installed is not on PATH"
     assert (claude.harness, claude.version, claude.error) == (
@@ -190,7 +191,7 @@ async def test_detect_finds_both_fakes_with_their_models(
 async def test_detect_probes_an_installed_cursor(
     tmp_path, fake_claude, fake_opencode, fake_cursor
 ):
-    _, _, _, cursor, _ = await detect(
+    _, _, _, cursor, *_ = await detect(
         tmp_path, bins(fake_claude, fake_opencode, cursor=fake_cursor)
     )
     assert cursor.error is None and cursor.bin == fake_cursor
@@ -360,6 +361,22 @@ async def test_a_cascade_out_of_ranking_order_warns(
     (f,) = at(found, "agents.unranked.models")
     assert f.message == "haiku (unranked) is above opus (57.6) in the ranking"
     assert at(found, "agents.ordered.models") == []
+
+
+async def test_a_borrowed_agent_with_its_own_agent_entries_warns(
+    tmp_path, fake_claude, fake_opencode
+):
+    text = """\
+default_agent: free
+agents:
+  free: {harness: opencode, models: [opencode-go/fake-pro, {agent: lender}], effort: high, permission: full}
+  lender: {harness: claude-code, models: [sonnet, {agent: other}], effort: high, permission: full}
+  other: {harness: claude-code, model: opus, effort: high, permission: full}
+"""
+    found = await run(tmp_path, text, fake_claude, fake_opencode)
+    (f,) = at(found, "agents.free.models")
+    assert f.level == "warn" and f.row == "agents.free"
+    assert f.message == "lender's own agent: entries are not followed"
 
 
 FULL_UNIT = {

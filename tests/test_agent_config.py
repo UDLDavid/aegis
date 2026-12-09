@@ -2,11 +2,17 @@ from pathlib import Path
 
 import pytest
 
-from aegis.agents import ConfigError, load_agents, model_suggestions, resolve
+from aegis.agents import (
+    ConfigError,
+    agents_from,
+    load_agents,
+    model_suggestions,
+    resolve,
+)
 from aegis.ops import OpError
 from aegis.queues import load_queues
 from aegis.quota_gate import pool_of
-from aegis.session import Connection
+from aegis.session import Connection, SpawnSpec
 
 
 def write(tmp_path: Path, text: str) -> Path:
@@ -128,6 +134,10 @@ def test_model_suggestions_are_the_models_agents_name_without_duplicates(tmp_pat
         "codex": [],
         "cursor": [],
         "pi": [],
+        "web-gemini": [],
+        "web-deepseek": [],
+        "web-qwen": [],
+        "web-chatgpt": [],
     }
 
 
@@ -427,3 +437,179 @@ def test_a_harness_override_drops_the_connection_and_derives_the_pool(tmp_path):
 def test_an_agent_without_a_connection_resolves_none(agents, tmp_path):
     spec = resolve(agents, None, "opus", {}, tmp_path)
     assert (spec.connection, spec.pool) == (None, None)
+
+
+GO_LEG = {
+    "harness": "claude-code",
+    "model": "ds-flash",
+    "effort": "high",
+    "permission": "full",
+    "base_url": "https://go.example/anthropic",
+    "pool": "opencode-go",
+}
+OC_LEG = {
+    "harness": "opencode",
+    "models": ["opencode-go/a", "opencode-go/b"],
+    "effort": "high",
+    "permission": "full",
+}
+CC_LEG = {
+    "harness": "claude-code",
+    "effort": "high",
+    "permission": "full",
+    "base_url": "https://cc.example/provider",
+    "pool": "none",
+}
+
+
+def from_map(agents: dict) -> dict:
+    return {a.name: a for a in agents_from({"agents": agents})}
+
+
+def test_plain_models_have_no_legs():
+    a = from_map({"oc": OC_LEG})["oc"]
+    assert a.legs == () and a.models == ("opencode-go/a", "opencode-go/b")
+
+
+def test_agent_entries_become_legs_in_order():
+    s = from_map(
+        {
+            "go": GO_LEG,
+            "oc": OC_LEG,
+            "s": CC_LEG
+            | {"models": ["sonnet", "kimi", {"agent": "go"}, {"agent": "oc"}]},
+        }
+    )["s"]
+    assert s.error is None and s.models == ("sonnet", "kimi")
+    assert [(leg.agent, leg.harness, leg.models) for leg in s.legs] == [
+        ("s", "claude-code", ("sonnet", "kimi")),
+        ("go", "claude-code", ("ds-flash",)),
+        ("oc", "opencode", ("opencode-go/a", "opencode-go/b")),
+    ]
+    assert s.legs[1].pool == "opencode-go" and s.legs[1].connection.base_url.startswith(
+        "https://go."
+    )
+    assert s.legs[0].pool == "none"
+
+
+@pytest.mark.parametrize(
+    "models, error",
+    [
+        ([{"agent": "go"}, "x"], "the first entry of models must be a model"),
+        (
+            ["x", {"agent": "nobody"}],
+            "models names agent 'nobody', which is not in agents",
+        ),
+        (["x", {"agent": "s"}], "models names this agent itself"),
+        (
+            ["x", {"agent": "go", "model": "y"}],
+            "an entry of models is a model name or {agent: name}",
+        ),
+    ],
+)
+def test_bad_agent_entries_stop_the_agent(models, error):
+    assert (
+        from_map({"go": GO_LEG, "s": CC_LEG | {"models": models}})["s"].error == error
+    )
+
+
+def test_a_broken_lender_stops_the_borrower():
+    bad = GO_LEG | {"effort": "huge"}
+    s = from_map({"go": bad, "s": CC_LEG | {"models": ["x", {"agent": "go"}]}})["s"]
+    assert s.error == "models names agent 'go', which cannot be spawned"
+
+
+def test_one_level_only_and_its_warning():
+    go = GO_LEG | {"model": None, "models": ["ds-flash", {"agent": "oc"}]}
+    s = from_map(
+        {"oc": OC_LEG, "go": go, "s": CC_LEG | {"models": ["x", {"agent": "go"}]}}
+    )["s"]
+    assert [leg.agent for leg in s.legs] == ["s", "go"]
+    assert "go's own agent: entries are not followed" in s.warnings[0]
+
+
+def test_adjacent_equal_engines_merge_and_repeats_drop():
+    twin = GO_LEG | {"model": "glm"}
+    s = from_map(
+        {
+            "go": GO_LEG,
+            "twin": twin,
+            "s": CC_LEG
+            | {"models": ["x", {"agent": "go"}, {"agent": "twin"}, {"agent": "go"}]},
+        }
+    )["s"]
+    assert [(leg.agent, leg.models) for leg in s.legs] == [
+        ("s", ("x",)),
+        ("go", ("ds-flash", "glm")),
+    ]
+
+
+CROSS_AGENTS = {
+    "go": GO_LEG,
+    "oc": OC_LEG,
+    "s": CC_LEG | {"models": ["sonnet", "kimi", {"agent": "go"}, {"agent": "oc"}]},
+}
+
+
+def test_resolve_carries_the_legs(tmp_path):
+    spec = resolve(agents_from({"agents": CROSS_AGENTS}), None, "s", {}, tmp_path)
+    assert spec.cascade == ("sonnet", "kimi")
+    assert spec.connection is not None and spec.pool == "none"
+    assert [(leg.agent, leg.harness, leg.models) for leg in spec.fallbacks] == [
+        ("go", "claude-code", ("ds-flash",)),
+        ("oc", "opencode", ("opencode-go/a", "opencode-go/b")),
+    ]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"model": "opus"}, {"harness": "opencode", "model": "opencode-go/x"}],
+)
+def test_an_override_drops_the_legs(tmp_path, overrides):
+    spec = resolve(
+        agents_from({"agents": CROSS_AGENTS}), None, "s", overrides, tmp_path
+    )
+    assert (spec.cascade, spec.fallbacks) == ((), ())
+
+
+def test_a_plain_agent_resolves_to_the_same_spec(tmp_path):
+    spec = resolve(agents_from({"agents": {"oc": OC_LEG}}), None, "oc", {}, tmp_path)
+    assert spec == SpawnSpec(
+        agent="oc",
+        model="opencode-go/a",
+        effort="high",
+        permission="full",
+        cwd=tmp_path,
+        harness="opencode",
+        cascade=("opencode-go/a", "opencode-go/b"),
+    )
+
+
+def test_a_one_model_head_leg_still_carries_a_cascade(tmp_path):
+    agents = agents_from(
+        {
+            "agents": {
+                "go": GO_LEG,
+                "s": CC_LEG | {"models": ["sonnet", {"agent": "go"}]},
+            }
+        }
+    )
+    spec = resolve(agents, None, "s", {}, tmp_path)
+    assert spec.cascade == ("sonnet",)
+    assert [leg.agent for leg in spec.fallbacks] == ["go"]
+
+
+def test_a_borrowed_model_that_fails_its_harness_stops_the_borrower():
+    """The borrowed models run on the lender's harness, so the borrower is
+    stopped by that harness's model check (_model_error)."""
+    bad = {
+        "harness": "opencode",
+        "model": "sonnet",
+        "effort": "high",
+        "permission": "full",
+    }
+    s = from_map({"bad": bad, "s": CC_LEG | {"models": ["x", {"agent": "bad"}]}})["s"]
+    assert s.error == (
+        "models names agent 'bad', whose model fails its harness: an OpenCode model"
+        " is provider/model, such as opencode-go/deepseek-v4-pro"
+    )

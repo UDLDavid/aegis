@@ -45,6 +45,7 @@ from .core import (
     window_pace,
 )
 from .commandcode import PROVIDER as COMMANDCODE
+from .codex import PROVIDER as CODEX
 from .cursor import PROVIDER as CURSOR
 from .opencode import PROVIDER as OPENCODE_GO
 from .projection import Projector, half_life
@@ -56,6 +57,7 @@ PROVIDERS: tuple[QuotaProvider, ...] = (
     OPENCODE_GO,
     CURSOR,
     COMMANDCODE,
+    CODEX,
 )
 # A session's recorded pool that names an account aegis reads no gauge for
 # (quota_gate.NONE, repeated here because quota_gate imports this module).

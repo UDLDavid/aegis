@@ -267,6 +267,7 @@ def test_go_declares_read_key_as_its_inference_key_and_the_others_none():
         "claude": None,
         "cursor": None,
         "commandcode": None,
+        "codex": None,
     }
 
 

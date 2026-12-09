@@ -65,12 +65,15 @@ from . import layout as canvas
 from . import ranking
 from . import workflow_store
 from .agent_ops import (
+    CASCADE_HANDOFF,
     far_error,
+    first_message,
     handoff_opening,
     register_agent_ops,
     spawn_opening,
     spawn_tail,
 )
+from .gc_ops import register_gc_ops
 from .artifact_ops import register_artifact_ops
 from .config_suggest import register_config_suggest
 from .secret_ops import register_secret_ops
@@ -85,12 +88,20 @@ from .agents import (
     model_suggestions,
     resolve,
 )
-from .cascade import Cooling, Fall, classify, cooling_owner, pick
+from .cascade import Cooling, Fall, classify, cooling_owner, pick, pick_legs
 from .cgroups import SessionCgroups
 from .channels import Channels, Throttle
 from .claude.process import PERMISSION_MODE, ControlError
-from .config import CONTEXT_DEFAULTS, Config, Snapshot, accept_version, write_host
+from .config import (
+    CONTEXT_DEFAULTS,
+    DEFAULT_KNOWLEDGE_SOURCES,
+    Config,
+    Snapshot,
+    accept_version,
+    write_host,
+)
 from .harness import harness_for
+from .model_catalog import ModelCatalog
 from .config_ops import register_config_ops
 from .doctor_watch import DoctorWatch
 from .confirm import Confirmations
@@ -113,9 +124,11 @@ from .park import Parker, Watchers
 from .push import register_push_ops
 from .queues import Queues
 from .journal.ops import register_journal_ops
+from .journal.paths import place
 from .journal.service import Journal
 from .knowledge.know_how import KnowHow
-from .knowledge.service import Knowledge
+from .knowledge.service import SCAN_EVERY_S, Knowledge
+from .knowledge.sources import Source
 from .knowledge.items import NAME_RE, Item
 from .skill_mcp import SkillServers
 from .knowledge_ops import (
@@ -128,7 +141,7 @@ from .knowledge_ops import (
 from .repos.service import Repos
 from .layout_ops import register_layout_ops
 from .fs_ops import register_fs_ops
-from . import fs_paths, fs_trash
+from . import file_locks, fs_paths, fs_trash
 from .schedule_ops import register_schedule_ops
 from .schedules import Schedules
 from .workflow_ops import register_workflow_ops
@@ -147,6 +160,7 @@ from .btws import SideNotes
 from .mentions import Mentions
 from .group_names import GroupNames
 from .recaps import Recaps
+from .workflow_recap import WorkflowRecaps
 from . import host_tokens
 from .policy_events import EventPump
 from .policy import (
@@ -259,6 +273,11 @@ class SpawnParams(_Strict):
     )
 
 
+class RealtimeInput(_Strict):
+    id: str = Field(min_length=1, max_length=64)
+    state: Literal["open", "closing", "ended"]
+
+
 class SendParams(_Strict):
     log_id: str
     text: str = ""
@@ -275,10 +294,25 @@ class SendParams(_Strict):
     # The box got dictated text since the last send: the agent reads the text
     # with dictation.NOTE after it (#579).
     dictated: bool = False
+    realtime: RealtimeInput | None = None
 
     @model_validator(mode="after")
     def _says_something(self) -> "SendParams":
-        if not self.text and not self.attachments:
+        if self.realtime:
+            if (
+                self.attachments
+                or self.dictated
+                or self.expect_rev is not None
+                or not self.nonce
+            ):
+                raise ValueError(
+                    "realtime input needs a nonce and takes no attachments or draft metadata"
+                )
+            if bool(self.text.strip()) != (self.realtime.state != "ended"):
+                raise ValueError(
+                    "realtime blocks need text, and capture-ended has none"
+                )
+        elif not self.text and not self.attachments:
             raise ValueError("a message needs text or attachments")
         return self
 
@@ -481,10 +515,11 @@ class ArchiveParams(_Strict):
 
 
 def _cooling_owner(spec: SpawnSpec) -> str:
-    """The owner a session's model falls are written and read under. A spec
-    carries no connection yet, so it is the harness; the connection's
-    endpoint takes its place when SpawnSpec gains one."""
-    return cooling_owner(spec.harness, None)
+    """The owner a session's model falls are written and read under: its
+    connection's endpoint, else its harness (cascade.cooling_owner)."""
+    return cooling_owner(
+        spec.harness, spec.connection.base_url if spec.connection else None
+    )
 
 
 def _cooling_pool(spec: SpawnSpec, model: str | None = None) -> str | None:
@@ -571,6 +606,7 @@ class App:
         self._config_task: asyncio.Task | None = None
         self._versions_task: asyncio.Task | None = None
         self._knowledge_task: asyncio.Task | None = None
+        self._knowledge_sources_task: asyncio.Task | None = None
         # Checks a save started in the background, held so none is collected.
         self._knowledge_soon: set[asyncio.Task] = set()
         self._background: set[asyncio.Task] = set()
@@ -636,7 +672,21 @@ class App:
         reg.knowledge = self.knowledge
         # knowledge.know_how too.
         if self.config.current().knowledge["know_how"]:
-            reg.know_how = KnowHow()
+            private = roots.state_root.resolve()
+
+            def notice_source(session, root: Path) -> bool:
+                view = self.view_of(session.log_id)
+                key = session.spec.owner or self.user
+                if root.is_relative_to(private):
+                    return False
+                if view is None or (key != self.user and key not in self.whos):
+                    return False
+                who = self.whos.get(key)
+                return self.policy.can(
+                    who, "read", view
+                ) and self.policy.knowledge_source(who, view, root)
+
+            reg.know_how = KnowHow(notice_source)
         self.skill_servers = SkillServers()
         reg.skill_servers = self.skill_servers
         reg.principal_of = lambda s: s.spec.owner or self.user
@@ -673,6 +723,7 @@ class App:
             self.versions.running["version"], self.publish
         )
         self.recaps = Recaps(self)
+        self.workflow_recaps = WorkflowRecaps(self)
         self.group_names = GroupNames(self)
         self.sessions.group_changed = self.group_names.changed
         self.side_notes = SideNotes(self)
@@ -744,11 +795,13 @@ class App:
         # Models that fell, and the one timer that releases held work when the
         # first of them is free again (cascade.py).
         self.cooling = Cooling()
+        self.model_catalog = reg.model_catalog = ModelCatalog(self)
         self._cool_timer: asyncio.TimerHandle | None = None
         self._cool_at: float | None = None
         reg.start_spec = self.start_spec
         reg.guard = self.guard
         reg.cascade = self.cascade_next
+        reg.cascade_legs = self.cascade_leg
         reg.start_pending_handoff = self.start_pending_handoff
         self.registry = Ops()
         self.registry.who = self.who
@@ -776,8 +829,10 @@ class App:
         register_config_suggest(self)
         self.setup_records = setup.register_setup(self)
         register_artifact_ops(self)
+        register_gc_ops(self)
         self.secrets = self.sessions.secrets = register_secret_ops(self)
         register_layout_ops(self)
+        self.file_writes = asyncio.Lock()
         self.fs_index, self.fs_tickets = register_fs_ops(self)
         register_term_ops(self)
         register_browser_ops(self)
@@ -1327,6 +1382,32 @@ class App:
         and its turns meet the agent's on_closed (guard_turn)."""
         if self.paused is not None:
             return spec, Gate("stopped", pause.WHY)
+        if spec.model_selector:
+            catalog = self.model_catalog
+            candidates = [
+                m
+                for m in catalog.candidates(spec.model_selector)
+                if catalog.permits(spec, m)
+            ]
+            if not candidates:
+                return spec, Gate(
+                    "closed",
+                    catalog.error
+                    or "No eligible free models match the selected providers",
+                )
+            if not spec.cascade:
+                if spec.model and spec.model not in candidates:
+                    return spec, Gate(
+                        "closed",
+                        catalog.reason(spec.model_selector, spec.model)
+                        or "Model is outside the free-only rule",
+                    )
+                spec = dataclasses.replace(
+                    spec,
+                    model=spec.model or candidates[0],
+                    cascade=tuple(candidates) if not spec.model else (spec.model,),
+                    models_observed_at=catalog.observed_at,
+                )
         if guarded:
             # A budget holds every model alike: read once, before the pick;
             # only a stop line on the spec's model outranks it (guard).
@@ -1335,23 +1416,30 @@ class App:
                 q = self.quota_guard(spec, queue, spec.model)
                 return spec, q if q.state == "stopped" else b
 
-        def gate(m: str) -> Gate:
+        def gate(spec: SpawnSpec, m: str) -> Gate:
+            if spec.model_selector and (why := self.model_catalog.restriction(spec, m)):
+                return Gate("closed", why)
             return self.quota_guard(spec, queue, m) if guarded else Gate("open")
 
         if spec.model not in spec.cascade:
-            return spec, gate(spec.model)
-        model, why = pick(
-            spec.cascade,
-            -1,
-            _cooling_owner(spec),
-            gate,
+            return spec, gate(spec, spec.model)
+        specs = spec.leg_specs()
+        i, model, why = pick_legs(
+            [
+                (
+                    s.cascade,
+                    _cooling_owner(s),
+                    (lambda m, s=s: gate(s, m)),
+                    (lambda m, s=s: _cooling_pool(s, m)),
+                )
+                for s in specs
+            ],
             self.cooling,
             time.time(),
-            lambda m: _cooling_pool(spec, m),
         )
-        if model is None:
+        if i is None:
             return spec, Gate("closed", why)
-        return dataclasses.replace(spec, model=model), Gate("open")
+        return dataclasses.replace(specs[i], model=model), Gate("open")
 
     def cascade_next(self, s, text: str) -> tuple[str | None, float] | None:
         """A cascade's turn failed: cool its model and pick the next one below
@@ -1366,12 +1454,42 @@ class App:
             spec.cascade,
             spec.cascade.index(spec.model),
             owner,
-            lambda m: self.gate(spec.owner, pool_of(spec, m), m),
+            lambda m: (
+                Gate("closed", why)
+                if spec.model_selector
+                and (why := self.model_catalog.restriction(spec, m))
+                else self.gate(spec.owner, pool_of(spec, m), m)
+            ),
             self.cooling,
             time.time(),
             lambda m: _cooling_pool(spec, m),
         )
         return model, until
+
+    def cascade_leg(self, s) -> tuple[int, str] | None:
+        """A cascade's current leg is exhausted: the first later leg with a
+        model free now, as (index into spec.fallbacks, model), or None. A
+        workflow node never leaves its leg (spec 2026-12-07, decisions)."""
+        spec = s.spec
+        if not spec.fallbacks or getattr(s, "workflow", None):
+            return None
+        specs = spec.leg_specs()[1:]
+        i, model, _ = pick_legs(
+            [
+                (
+                    x.cascade,
+                    _cooling_owner(x),
+                    (lambda m, x=x: self.gate(x.owner, pool_of(x, m), m)),
+                    (lambda m, x=x: _cooling_pool(x, m)),
+                )
+                for x in specs
+            ],
+            self.cooling,
+            time.time(),
+        )
+        if i is None or model is None:
+            return None
+        return i, model
 
     def cool(
         self, owner: str, model: str, fall: Fall, pool: str | None = None
@@ -1933,6 +2051,7 @@ class App:
         # Before any session starts its own: the OpenCode servers a server or
         # test that is gone left behind (#620).
         opencode_sweep.sweep()
+        self.model_catalog.start()
         self._config_task = asyncio.create_task(self.config.watch())
         # Before any session starts, so every harness child gets its cgroup.
         self.sessions.cgroups = SessionCgroups.setup(
@@ -2004,7 +2123,8 @@ class App:
         self._versions_task = asyncio.create_task(self._startup_versions())
         # The knowledge flags, at boot and then daily, off the loop.
         self._knowledge_task = asyncio.create_task(self._knowledge_checks())
-        # The nightly model ranking, at boot and then daily (ranking.py).
+        self._knowledge_sources_task = asyncio.create_task(self._knowledge_sources())
+        # The shared model catalogue, at boot and every 15 minutes (ranking.py).
         self._ranking_task = asyncio.create_task(self._ranking_downloads())
         # In the background too, for the new tab's doctor row (doctor_watch.py).
         self.doctor_watch.start()
@@ -2038,6 +2158,7 @@ class App:
                 )
 
     async def shutdown(self) -> None:
+        await self.model_catalog.stop()
         stopping_at = restarts.stopping(self.roots.state_root)
         await self.events.close()
         await self.push.sender.stop()
@@ -2051,6 +2172,10 @@ class App:
             self._versions_task.cancel()
         if self._knowledge_task is not None:
             self._knowledge_task.cancel()
+        if self._knowledge_sources_task is not None:
+            self._knowledge_sources_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._knowledge_sources_task
         for task in list(self._knowledge_soon):
             task.cancel()
         await self.doctor_watch.stop()
@@ -2072,6 +2197,7 @@ class App:
         await self.monitors.shutdown()
         await self.feeds.shutdown()
         await self.recaps.shutdown()
+        await self.workflow_recaps.shutdown()
         await self.group_names.shutdown()
         if self.sessions.sign_in is not None:
             await self.sessions.sign_in.shutdown()
@@ -2153,6 +2279,66 @@ class App:
         self._knowledge_soon.add(task)
         task.add_done_callback(self._knowledge_soon.discard)
 
+    async def knowledge_source_settings(self) -> tuple[Path, list[Source]]:
+        private = await asyncio.to_thread(self.roots.state_root.resolve)
+        configured = [
+            Source(
+                Path("/", *(self.roots.config_root / setting.root).parts[1:]),
+                setting.format,
+                setting.include,
+                setting.exclude,
+                private=private,
+                optional=setting in DEFAULT_KNOWLEDGE_SOURCES,
+                writable=setting.writable,
+            )
+            for setting in self.config.current().knowledge["sources"]
+        ]
+        configured = [
+            source for source in configured if not source.root.is_relative_to(private)
+        ]
+        self.knowledge.sources.configure(configured)
+        return private, configured
+
+    async def _refresh_knowledge_sources(self) -> int:
+        directories = {str(self.roots.config_root)}
+        directories.update(str(s.spec.cwd) for s in self.sessions.sessions.values())
+
+        def worktrees() -> set[Path]:
+            return {
+                Path(top) for directory in directories if (top := place(directory)[2])
+            }
+
+        tops = await asyncio.to_thread(worktrees)
+        private, configured = await self.knowledge_source_settings()
+        sources = set(configured) | self.knowledge.sources.worktrees()
+        sources.update(
+            Source(
+                top / "know-how",
+                "know-how",
+                worktree=top,
+                private=private,
+                writable=True,
+            )
+            for top in tops
+            if not (top / "know-how").is_relative_to(private)
+        )
+        await asyncio.gather(
+            *(self.knowledge.refresh_source(source) for source in sources)
+        )
+        return len(sources)
+
+    async def _knowledge_sources(self) -> None:
+        first = True
+        while True:
+            try:
+                count = await self._refresh_knowledge_sources()
+                if first:
+                    log.info("knowledge source startup scan finished (%d roots)", count)
+                    first = False
+            except Exception:
+                log.exception("could not refresh knowledge sources")
+            await asyncio.sleep(SCAN_EVERY_S)
+
     async def _knowledge_checks(self) -> None:
         """The daily pass: every principal's memories flagged once at boot,
         then every ``KNOWLEDGE_CHECK_S``. Never fails the server, and one
@@ -2168,8 +2354,8 @@ class App:
             await asyncio.sleep(KNOWLEDGE_CHECK_S)
 
     async def _ranking_downloads(self) -> None:
-        """Download the nightly model ranking at boot and then daily, an hour
-        later after a failure, while ``model_ranking`` is on. Never fails
+        """Download the shared model catalogue at boot and every 15 minutes,
+        retrying after a failure, while ``model_ranking`` is on. Never fails
         the server."""
         path = self.roots.state_root / "models.json"
         while True:
@@ -2460,8 +2646,30 @@ class App:
             return reg.rename(s.log_id, arg, None)
         if name == "title":
             return reg.rename(s.log_id, None, arg)
+        if name == "gc":
+            if arg and (not arg.isdigit() or int(arg) < 1):
+                raise OpError("bad_params", "usage: /gc [days], with days >= 1")
+            return await self.registry.call(
+                "gc.propose",
+                {"log_id": s.log_id, "days": int(arg) if arg else 30},
+                caller,
+            )
         if name == "btw":
             return self.side_notes.ask(s, arg)
+        if name in ("lock", "unlock"):
+            if caller.is_agent or caller.link:
+                raise OpError("forbidden", "file locks require a local person")
+            try:
+                async with self.file_writes:
+                    return await asyncio.to_thread(
+                        file_locks.change,
+                        s.spec.cwd.resolve(),
+                        arg,
+                        name,
+                        guard=self.roots.state_root.resolve(),
+                    )
+            except (OSError, ValueError) as e:
+                raise OpError("file_lock_error", str(e)) from e
         if name == "help":
             return None  # the client opens its menu or the Help tab; nothing goes to claude
         if name == "tutorial":
@@ -2801,10 +3009,17 @@ class App:
         return r
 
     async def _start_handoff(
-        self, old, p: HandoffParams, capped: bool, caller: Caller
+        self,
+        old,
+        p: HandoffParams,
+        capped: bool,
+        caller: Caller,
+        fall: dict | None = None,
     ) -> dict:
         """Start the session that continues ``old``, and send its first message.
-        The old one is archived when it finishes its first turn."""
+        The old one is archived when it finishes its first turn. ``fall`` is a
+        cascade handoff's leg and model: the new spec runs that leg, and the
+        first message carries what the failed model could not write."""
         if (far := self._far_of(p)) is not None:
             return await self._start_far_handoff(old, p, far, caller)
         reg = self.sessions
@@ -2814,18 +3029,34 @@ class App:
         kids = tuple(
             k.handle for k in reg.sessions.values() if k.spec.spawned_by == old.log_id
         )
+        base = (
+            old.spec.on_leg(fall["leg"], model=fall["model"])
+            if fall
+            else self._handoff_spec(old, p, capped)
+        )
         spec = dataclasses.replace(
-            self._handoff_spec(old, p, capped),
+            base,
             continues=old.log_id,
             spawned_from=None,
             group=old.spec.group,
         )
-        spec, g = self.start_spec(spec, guarded=False)
+        if fall:
+            # cascade_leg already picked the leg and model with the gates: run
+            # them as named, so the row says the model that runs. Only a
+            # paused server refuses.
+            g = Gate("stopped", pause.WHY) if self.paused is not None else Gate("open")
+        else:
+            spec, g = self.start_spec(spec, guarded=False)
         if not g.may_start:
             raise OpError("quota_closed", refusal(spec.owner or self.user, g))
         # Set before the spawn awaits, so a second click in that window is
         # refused rather than starting a second session.
-        old.mark_continued("starting")
+        if fall:
+            # The pending fall stays until the new session has the task: the
+            # flag is read from it.
+            old._set(continued_by="starting")
+        else:
+            old.mark_continued("starting")
         try:
             s = await reg.spawn(spec)
         except (OSError, TimeoutError) as e:
@@ -2840,6 +3071,10 @@ class App:
         # What would wake the old session wakes the new one (#1019); moved
         # back if it does not take over (Registry._call_off_handoff).
         carried = reg.carry(old.log_id, s.log_id)
+        # A cascade's queue task moves with the session (spec 2026-12-07),
+        # before the first message, so a fast first turn completes it.
+        if fall and reg.queues is not None:
+            reg.queues.move_worker(old.log_id, s.log_id)
         # The person's settings on the session follow it too (#1022).
         settings = []
         if old.autohandoff:
@@ -2857,19 +3092,41 @@ class App:
         what = carried + settings
         old.report({"kind": "handoff_to", "handle": s.handle, "carried": what})
         s.report({"kind": "handoff_from", "handle": old.handle, "carried": what})
+        instruction = (
+            CASCADE_HANDOFF.format(
+                from_model=old.spec.model,
+                from_harness=old.spec.harness,
+                error=fall["error"],
+                harness=spec.harness,
+                model=spec.model,
+                handle=old.handle,
+            )
+            if fall
+            else p.msg
+        )
         prompt = handoff_opening(
             old.handle,
             report.get("handoff"),
             spawn_tail(old.entries()),
             kids=kids,
-            instruction=p.msg,
+            instruction=instruction,
             carried=carried,
+            first=first_message(old.entries()) if fall else None,
         )
         try:
             await s.send(prompt)
-        except (BrokenPipeError, ConnectionResetError, FileNotFoundError) as e:
+        except Exception as e:
+            # A cascade's task moved back, so its session owns it when the
+            # start is called off below and it fails with the reason.
+            if fall and reg.queues is not None:
+                reg.queues.move_worker(s.log_id, old.log_id)
             old.mark_continued(None)
             reg.carry(s.log_id, old.log_id)
+            # Nothing owns the half-started session now: close it.
+            try:
+                await reg.close(s.log_id)
+            except Exception:
+                log.exception("aegis: could not close %s after its handoff", s.handle)
             raise OpError(
                 "harness_failed", f"{s.handle} did not take its first message: {e}"
             ) from e
@@ -2878,12 +3135,21 @@ class App:
     async def start_pending_handoff(self, old) -> None:
         """The agent's turn ended: start the handoff it asked for. Nobody waits
         on an answer here, so a refusal gives the session back and says why."""
-        params = HandoffParams(**(old.handoff_pending or {}))
+        params = dict(old.handoff_pending or {})
+        fall = params.pop("cascade", None)
+        params = HandoffParams(**params)
         try:
             caller = Caller("agent", old.log_id)
-            await self._start_handoff(old, params, capped=True, caller=caller)
-        except OpError as e:
-            self.sessions.call_off_pending(old, f"did not start: {e.message}")
+            await self._start_handoff(
+                old, params, capped=True, caller=caller, fall=fall
+            )
+        except Exception as e:
+            # Anything that stopped the start calls it off: a fall's task
+            # would otherwise stay running with nobody to end it.
+            why = e.message if isinstance(e, OpError) else f"{type(e).__name__}: {e}"
+            self.sessions.call_off_pending(
+                old, f"did not start: {why}", cascade=bool(fall)
+            )
 
     async def _spawn_far(
         self, p: SpawnParams, name: str, far: str, parent, caller: Caller
@@ -3044,7 +3310,8 @@ class App:
         @r.op("agents.list", agent=True, read=True, access="read")
         async def agents_list(_, caller):
             """The agents you can spawn, each a preset of harness, model, effort
-            and permission. session_spawn starts one and can override those."""
+            and permission, with descriptions explaining when to choose each.
+            session_spawn starts one and can override those."""
             agents, default = self._agents()
             agents = [
                 a
@@ -3053,7 +3320,7 @@ class App:
                     caller,
                     agent=a.name,
                     harness=a.harness,
-                    model=a.model,
+                    **({} if a.model_selector else {"model": a.model}),
                     effort=a.effort,
                     permission=a.permission,
                 )
@@ -3215,6 +3482,44 @@ class App:
             s = reg.open(p.log_id)
             s.check_lock()  # before a / command or an upload acts on it
             s.check_handed_off()
+            if p.realtime is not None:
+                if caller.is_agent:
+                    raise OpError(
+                        "forbidden", "realtime input comes from the person's microphone"
+                    )
+                assert p.nonce is not None
+                if p.nonce in s.fold().realtime_receipts or any(
+                    (message.get("realtime") or {}).get("nonce") == p.nonce
+                    for message in s.held
+                ):
+                    return
+                await self.resume_one(s)
+                state = p.realtime.state
+                text = p.text.strip()
+                if state == "ended":
+                    header = "> from person:microphone · realtime capture ended"
+                    body = "Realtime microphone capture ended. Continue as the person’s task calls for."
+                else:
+                    header = f"> from person:microphone · realtime transcript · capture {state}"
+                    body = (
+                        "The person's speech is arriving in blocks. Respond quickly when useful. "
+                        "You may wait silently for more context or queue small work as appropriate. "
+                        "Follow the person's task and allow for transcription errors.\n\n"
+                        + text
+                    )
+                await s.deliver(
+                    header,
+                    body,
+                    urgent=True,
+                    by_person=True,
+                    realtime={
+                        "id": p.realtime.id,
+                        "state": state,
+                        "text": text,
+                        "nonce": p.nonce,
+                    },
+                )
+                return
             # A message written offline carries the transcript's revision as the
             # writer saw it: if anything a person reads has happened since, it
             # goes back to ask instead of answering a question no longer asked.
