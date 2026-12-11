@@ -102,7 +102,7 @@ async def envs(path: Path, log_id: str) -> list[dict]:
 
 
 def LIN(rec: dict) -> dict:
-    return {k: v for k, v in rec.items() if k != "AEGIS_SESSION"}
+    return {k: v for k, v in rec.items() if k in LINEAGE_VARS}
 
 
 async def lineage(path: Path, s) -> dict:
