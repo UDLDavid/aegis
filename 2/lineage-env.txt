@@ -1,0 +1,17 @@
+$ tr "\0" "\n" < /proc/<serve pid>/environ | grep -E "^AEGIS_(CONTINUES|SPAWNED_BY)="   # the try-out server itself
+AEGIS_CONTINUES=outer-leak
+AEGIS_SPAWNED_BY=outer-leak
+
+$ env | grep '^AEGIS_' | grep -v TOKEN | sort   # in the person session
+AEGIS_MCP_URL=http://127.0.0.1:8799/mcp
+AEGIS_SESSION=20261211-174745-951406
+
+$ env | grep '^AEGIS_' | grep -v TOKEN | sort   # in the child session
+AEGIS_MCP_URL=http://127.0.0.1:8799/mcp
+AEGIS_SESSION=20261211-174751-0dcf48
+AEGIS_SPAWNED_BY=20261211-174745-951406
+
+$ env | grep '^AEGIS_' | grep -v TOKEN | sort   # in the worker session
+AEGIS_MCP_URL=http://127.0.0.1:8799/mcp
+AEGIS_QUEUE_TASK=task-a1248d91
+AEGIS_SESSION=20261211-174751-296d97
