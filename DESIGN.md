@@ -476,6 +476,19 @@ reaches the shell. `call._post` reads it when no token is in the environment.
 restart creates a new file. It grants the same session authority to processes
 of the same OS user; it is not a boundary between those processes.
 
+**A session's lineage rides in the same environment.** `harness.session_env`
+is the one place a harness child's environment is built: the base, a host's
+spawn env, the lineage, then `AEGIS_SESSION`, the endpoint and the token.
+`Session.lineage` computes the lineage at every process start from the
+session's own state (`spec.continues`, `spawned_by`, `spawned_from`, `worker`,
+`workflow`, `schedule`) and passes it in `Launch.lineage`, so a value is as of
+the process's last start, and a workflow node, which carries no `schedule`,
+names its run's schedule through `Host.run_schedule`. The six
+`harness.LINEAGE_VARS` are stripped from everything inherited, a probe launch
+without a log id included, and from the host's env: a server that itself runs
+inside a session does not hand its own lineage to a person's session, and a host
+cannot forge one. A variable that does not apply is absent, never empty. The
+help page `sessions` documents them as an interface for hooks.
 **A session's other MCP servers are composed at each start (#960).**
 `App.mcp_for` reads the config in force, so an edit applies at the next start:
 the agent's `mcp:` names, from the file's map or `Server(mcp=...)`, then the
