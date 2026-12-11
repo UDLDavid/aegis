@@ -489,6 +489,7 @@ without a log id included, and from the host's env: a server that itself runs
 inside a session does not hand its own lineage to a person's session, and a host
 cannot forge one. A variable that does not apply is absent, never empty. The
 help page `sessions` documents them as an interface for hooks.
+
 **A session's other MCP servers are composed at each start (#960).**
 `App.mcp_for` reads the config in force, so an edit applies at the next start:
 the agent's `mcp:` names, from the file's map or `Server(mcp=...)`, then the
