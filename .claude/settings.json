@@ -1,0 +1,13 @@
+{
+  "extraKnownMarketplaces": {
+    "delfoss": {
+      "source": {
+        "source": "github",
+        "repo": "UDLDavid/delfoss"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "delfoss@delfoss": true
+  }
+}
