@@ -160,9 +160,9 @@ async def test_a_connection_agents_one_shot_runs_on_its_endpoint(
     from aegis import oneshot
     from aegis.session import Connection
 
-    from .test_claude_login import GOOD, put
+    from .test_claude_login import GOOD
 
-    put(GOOD)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", GOOD)
     auth = tmp_path / "auth.json"
     auth.write_text(json.dumps({"opencode-go": {"type": "api", "key": "sk-go"}}))
     monkeypatch.setenv("OPENCODE_AUTH", str(auth))

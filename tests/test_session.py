@@ -16,7 +16,7 @@ from aegis.transcript.store import Store, read_store
 
 from .conftest import cmdline, until
 from .test_agents import World, turn, world  # noqa: F401  (fixture)
-from .test_claude_login import BAD, cards, put
+from .test_claude_login import cards
 
 
 class Harness:
@@ -856,7 +856,7 @@ async def test_a_turn_end_passes_the_session_pool_to_the_quota(world, monkeypatc
 async def test_a_failed_sign_in_off_claudes_pool_raises_no_claude_card(
     world, monkeypatch
 ):
-    put(BAD)
+    monkeypatch.setenv("FAKE_CLAUDE_AUTH_FAIL", "1")
     raised: list[str] = []
     real = world.app.sessions.sign_in.failed
     monkeypatch.setattr(
@@ -906,7 +906,8 @@ async def test_a_connection_child_runs_on_its_endpoint_without_a_claude_token(
     tmp_path, fake_claude, monkeypatch
 ):
     _keyed(tmp_path)
-    put("sk-ant-oat01-" + "A1b2_C3d4-" * 9)  # a token file, as on any server
+    # A server whose environment sets a token passes it on unchanged.
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-" + "A1b2_C3d4-" * 9)
     log = tmp_path / "env.log"
     monkeypatch.setenv("FAKE_CLAUDE_ENV_LOG", str(log))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-the-servers-own")

@@ -74,10 +74,10 @@ from .agent_ops import (
     spawn_tail,
 )
 from .gc_ops import register_gc_ops
+from .annotation_ops import register_annotation_ops
 from .artifact_ops import register_artifact_ops
 from .config_suggest import register_config_suggest
 from .secret_ops import register_secret_ops
-from .claude import login as claude_login
 from .signin.core import SignIns
 from .signin.recipes import load_recipes
 from .agents import (
@@ -88,7 +88,7 @@ from .agents import (
     model_suggestions,
     resolve,
 )
-from .cascade import Cooling, Fall, classify, cooling_owner, pick, pick_legs
+from .cascade import Cooling, Fall, Step, classify, cooling_owner, pick, pick_legs
 from .cgroups import SessionCgroups
 from .channels import Channels, Throttle
 from .claude.process import PERMISSION_MODE, ControlError
@@ -117,6 +117,8 @@ from .feeds import Feeds
 from .monitors import Monitors, iso_now
 from .names import valid_handle
 from .notice_ops import register_notice_ops
+from .run_ops import register_run_ops
+from .attest_ops import register_attest_ops
 from .notices import Notices
 from .nudges import Nudges
 from . import park
@@ -150,6 +152,7 @@ from .notice_sources import Item as NoticeItem
 from .quota import Quota
 from .quota.commandcode import key_from_agents
 from .quota_gate import (
+    NONE,
     Gate,
     continued,
     opens_again,
@@ -295,6 +298,7 @@ class SendParams(_Strict):
     # with dictation.NOTE after it (#579).
     dictated: bool = False
     realtime: RealtimeInput | None = None
+    canvas: bool = False
 
     @model_validator(mode="after")
     def _says_something(self) -> "SendParams":
@@ -652,7 +656,7 @@ class App:
             self.terminals,
             self._sign_in_recipes,
             lambda text, s: self.toast(text, "error", source=s),
-            {"claude-code": self._check_claude_token, "opencode": self._check_opencode},
+            {"opencode": self._check_opencode},
         )
         self.journal = Journal(
             roots.state_root,
@@ -830,6 +834,7 @@ class App:
         self.setup_records = setup.register_setup(self)
         register_artifact_ops(self)
         register_gc_ops(self)
+        register_annotation_ops(self)
         self.secrets = self.sessions.secrets = register_secret_ops(self)
         register_layout_ops(self)
         self.file_writes = asyncio.Lock()
@@ -843,6 +848,8 @@ class App:
         register_help_ops(self)
         register_knowledge_ops(self)
         register_notice_ops(self)
+        register_run_ops(self)
+        register_attest_ops(self)
         register_schedule_ops(self)
         register_workflow_ops(self)
         self.mcp_server, self.mcp_app = build_mcp(
@@ -861,17 +868,6 @@ class App:
             if (r := recipes.get(harness)) is not None and r.cmd[0] == name:
                 r.cmd = [binary, *r.cmd[1:]]
         return recipes
-
-    async def _check_claude_token(self, found: dict) -> str | None:
-        """A Claude setup-token, from the login's screen or pasted: its shape,
-        then one request with it; kept at mode 0600 when it signs in."""
-        token = found["token"].strip()
-        if why := claude_login.shape_error(token):
-            return why
-        if why := await claude_login.probe(self.claude_bin, token):
-            return f"Claude Code refused it: {why}"
-        await asyncio.to_thread(claude_login.write_token, token)
-        return None
 
     async def _check_opencode(self, found: dict) -> str | None:
         """OpenCode stores a key without trying it: one short standalone turn
@@ -1441,18 +1437,46 @@ class App:
             return spec, Gate("closed", why)
         return dataclasses.replace(specs[i], model=model), Gate("open")
 
-    def cascade_next(self, s, text: str) -> tuple[str | None, float] | None:
+    def cascade_next(self, s, text: str) -> Step | None:
         """A cascade's turn failed: cool its model and pick the next one below
-        it, with the gate of the session's owner (Host.cascade_next)."""
+        it, with the gate of the session's owner (Host.cascade_next).
+
+        A quota or rate-limit failure (``Fall.quota``) may not continue this
+        turn on a model that draws on another quota (SCOPE-2). Only a model
+        provably in the failed model's pool is a candidate; when none is, the
+        step is blocked and the turn ends on the model it failed on, not on
+        another provider's quota. An availability failure still falls across
+        the cascade, because no quota is being switched."""
         spec = s.spec
         fall = classify(spec.harness, text)
         if fall is None:
             return None
         owner = _cooling_owner(spec)
-        until = self.cool(owner, spec.model, fall, _cooling_pool(spec))
+        failed_pool = _cooling_pool(spec)
+        until = self.cool(owner, spec.model, fall, failed_pool)
+        models = spec.cascade
+        after = spec.cascade.index(spec.model)
+        if fall.quota:
+            # The session's pool, not its harness, names the quota (pool_of).
+            below = spec.cascade[after + 1 :]
+            models = tuple(
+                m
+                for m in below
+                if failed_pool not in (None, NONE)
+                and _cooling_pool(spec, m) == failed_pool
+            )
+            after = -1
+            if not models and below:
+                return Step(
+                    None,
+                    until,
+                    "a quota failure may not continue on a model that draws on "
+                    "another quota",
+                )
+            # No model below at all is the ordinary exhausted cascade.
         model, _ = pick(
-            spec.cascade,
-            spec.cascade.index(spec.model),
+            models,
+            after,
             owner,
             lambda m: (
                 Gate("closed", why)
@@ -1464,7 +1488,7 @@ class App:
             time.time(),
             lambda m: _cooling_pool(spec, m),
         )
-        return model, until
+        return Step(model, until)
 
     def cascade_leg(self, s) -> tuple[int, str] | None:
         """A cascade's current leg is exhausted: the first later leg with a
@@ -3482,6 +3506,13 @@ class App:
             s = reg.open(p.log_id)
             s.check_lock()  # before a / command or an upload acts on it
             s.check_handed_off()
+            if p.canvas:
+                if caller.is_agent or p.nonce is None or p.realtime is not None:
+                    raise OpError(
+                        "bad_params", "Canvas delivery requires a person and a nonce"
+                    )
+                if p.nonce in s.fold().canvas_receipts:
+                    return
             if p.realtime is not None:
                 if caller.is_agent:
                     raise OpError(
@@ -3600,6 +3631,7 @@ class App:
                     typed=text,
                     attached=sent,
                     by_person=not caller.is_agent,
+                    canvas_nonce=p.nonce if p.canvas else None,
                 )
                 self.mentions.carried(s, carried)
                 if not_saved:

@@ -213,6 +213,7 @@ class Fold:
         # that text, while the pending entry shows what the person typed.
         self._said: dict[str, str] = {}
         self._inbox_parts: dict[str, list[str]] = {}
+        self.canvas_receipts: set[str] = set()
         self.realtime_receipts: set[str] = set()
         self._calls: dict[str, ToolCall] = {}
         # Whether the last shell command failed: a test or a read after it is
@@ -664,6 +665,8 @@ class Fold:
         if kind == "realtime_held":
             return self._upsert(self._voice_row(rec["realtime"], ts, "held"))
         if kind == "send":
+            if nonce := rec.get("canvas_nonce"):
+                self.canvas_receipts.add(nonce)
             clock = self.standing["clock"]
             self._slash_idle = (
                 str(rec.get("text") or "").startswith("/")
@@ -932,6 +935,7 @@ class Fold:
             "cascade_handoff",
             "cascade_exhausted",
             "cascade_stopped",
+            "cascade_blocked",
         ):
             # A cascade's turn failed and fell to the next model (session.py).
             if kind == "cascade":
@@ -953,6 +957,8 @@ class Fold:
                 )
             elif kind == "cascade_exhausted":
                 line = f"cascade exhausted: {rec.get('error')}"
+            elif kind == "cascade_blocked":
+                line = f"cascade held: {rec.get('why')} ({rec.get('error')})"
             else:
                 by = "stopped" if rec.get("by") == "stop" else "interrupted"
                 line = f"cascade: {by} before continuing on {rec.get('to')}"
@@ -1129,6 +1135,8 @@ class Fold:
                 file_id=rec.get("file_id"),
                 url=files.url(str(rec.get("file_id")), str(rec.get("name"))),
                 started=rec.get("started"),
+                markdown=rec.get("markdown", False),
+                canvas_version=rec.get("canvas_version") or 0,
             )
             status = old["status"] if old else "live"
             return self._upsert(
@@ -1146,6 +1154,8 @@ class Fold:
             )
         if kind in (
             "artifact_state",
+            "artifact_canvas",
+            "artifact_markdown",
             "artifact_event",
             "artifact_submit",
             "artifact_close",
@@ -1161,6 +1171,10 @@ class Fold:
                     rec.get("by") or "page",
                     i,
                 )
+            elif kind == "artifact_markdown":
+                det["markdown_revision"] = rec["revision"]
+            elif kind == "artifact_canvas":
+                det["canvas_revision"] = rec["revision"]
             elif kind == "artifact_event":
                 det["events"] = (
                     det["events"]
@@ -1253,8 +1267,9 @@ class Fold:
                 {**e, "status": status, "summary": status, "detail": det}
             )
         if kind == "claude_login":
-            # The Claude sign-in card (claude/login.py): a later record with the
-            # same id adds the sessions that failed since.
+            # The old Claude sign-in card, kept so older transcripts still
+            # draw: a later record with the same id adds the sessions that
+            # failed since. aegis keeps no token now (signin/core.py).
             cid = str(rec.get("card_id"))
             prev = self._entries.get(cid)
             det = {
@@ -1873,10 +1888,13 @@ class Fold:
                 report = None  # made in an earlier turn; this one ended without one
             error = ""
             if ev.is_error and not interrupted:
+                reason = ev.subtype
+                if reason == "success":
+                    reason = ev.error_text
                 error = (
                     "Sign-in failed"
                     if ev.auth_failed
-                    else f"turn failed ({ev.subtype or 'error'})"
+                    else f"turn failed ({reason or 'error'})"
                 )
             self._stand(report=report, turn_error=error)
             # A turn that handed back to the person starts idle; one that ended

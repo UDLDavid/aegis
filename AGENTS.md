@@ -17,6 +17,22 @@ never import it. Its design is `legacy/DESIGN.md`.
 you.** This file changes when aegis's goals change. Nothing in it should be made
 false by a commit that adds a module, a tool or a test.
 
+## Constitutional review
+
+Read `CONSTITUTION.md` before planning a change. Amend it through an ordinary
+pull request.
+
+- For every PR, have an agent who did not implement the change review the
+  final diff against the applicable articles. Commit the review to
+  `reviews/<pr-number>/review.md`. Update it if the change evolves.
+- Before every release, have an independent agent review **all** articles
+  against the final candidate. Commit the review to
+  `reviews/vX.Y.Z/review.md` before tagging. Revisit it if the candidate changes.
+
+In plain Markdown, explain which articles apply, what evidence supports the
+conclusion and any discrepancies or gaps. Resolve violations before merging
+or publishing. These reviews require no signature or automated check.
+
 ## What done means
 
 A change is done when:

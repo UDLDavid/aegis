@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from . import launch
-from .claude import connection as claude_connection, login
+from .claude import connection as claude_connection
 from .agents import ConfigError, connection_of, load_agents, read_config
 from .codex.config import split_model
 
@@ -195,22 +195,21 @@ def _number(value, kind: type[float] | type[int]) -> float | int:
         return kind(0)
 
 
-def _answer(c: dict, out: type[T]) -> dict:
-    """The answer a transport field carries as a serialized object.
-
-    A harness's own ``text`` field can hold the model's JSON answer as a
-    string. When that inner object validates, it is the answer, not the
-    envelope around it (#1194)."""
-    for key, value in c.items():
-        if key not in out.model_fields or not isinstance(value, str):
-            continue
-        for nested in _objects(value):
-            try:
-                out.model_validate(nested)
-            except ValidationError:
-                continue
-            return nested
-    return c
+def _event_answer(event: dict) -> dict | None:
+    """Decode a whole JSON answer carried as text by OpenCode or Codex."""
+    if event.get("type") == "text":
+        part = event.get("part")
+    elif event.get("type") in ("item/completed", "item.completed"):
+        part = event.get("item")
+    else:
+        return None
+    if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+        return None
+    try:
+        answer = json.loads(part["text"])
+    except ValueError:
+        return None
+    return answer if isinstance(answer, dict) else None
 
 
 def parse(stdout: str, out: type[T]) -> tuple[T | None, float, int]:
@@ -229,12 +228,18 @@ def parse(stdout: str, out: type[T]) -> tuple[T | None, float, int]:
                 break
     candidates: list[dict] = []
     for value in values:
+        structured = value.get("structured_output")
+        if isinstance(structured, dict):
+            candidates.append(structured)
+        event_answer = _event_answer(value)
+        if event_answer is not None:
+            candidates.append(event_answer)
         candidates.extend(_dicts(value))
         for text in _strings(value):
             candidates.extend(_objects(text))
     for c in candidates:
         try:
-            return out.model_validate(_answer(c, out)), cost, ms
+            return out.model_validate(c), cost, ms
         except ValidationError:
             continue
     return None, cost, ms
@@ -250,8 +255,9 @@ async def run(
     pool: str | None = None,
 ) -> str:
     """stdout of one call (launch.py). A cancelled caller kills its claude:
-    one left running would keep billing. A claude-code agent's ``connection``
-    sends the call to its endpoint with its key, and no Claude token."""
+    one left running would keep billing. The child inherits the server's
+    environment, sign-in included, unchanged; a claude-code agent's
+    ``connection`` sends the call to its endpoint with its key instead."""
     cwd.mkdir(parents=True, exist_ok=True)
     thinking = {"MAX_THINKING_TOKENS": "0"}
     env = {**os.environ, **thinking}
@@ -261,8 +267,6 @@ async def run(
             env = {**claude_connection.base_env(connection, pool), **thinking}
         except claude_connection.KeyProblem as e:
             raise OneshotError(str(e)) from e
-    elif harness == "claude-code":
-        env = login.with_token(env) or env
     try:
         proc = await launch.child(
             argv,

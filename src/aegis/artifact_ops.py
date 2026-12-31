@@ -11,12 +11,15 @@ with the artifact id the host holds, never one the page sent.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 import shutil
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from . import artifacts, dictation, files, tables
+from . import artifacts, dictation, files, tables, markdown_artifacts as md
+from . import canvas as document
+from .canvas_ops import apply_edit, document_path, register_canvas_ops
 from . import attachments as att
 from . import layout as canvas
 from .artifacts import ArtifactError
@@ -37,6 +40,7 @@ ERROR_MESSAGE_MAX = 4000
 
 
 class ArtifactCreate(_Strict):
+    format: Literal["markdown"] = "markdown"
     title: str = Field(
         min_length=1,
         max_length=artifacts.TITLE_MAX,
@@ -53,12 +57,26 @@ class ArtifactId(_Strict):
     id: str
 
 
+class ArtifactRead(ArtifactId):
+    revision: int | None = Field(None, ge=0)
+    since: int = Field(0, ge=0)
+    through: int | None = Field(None, ge=0)
+
+
 class ArtifactSend(ArtifactId):
+    revision: int | None = Field(None, ge=0)
+    markdown: str = Field(
+        "",
+        max_length=65536,
+        description="Historical Canvas only. Write artifact.md for new drafts.",
+    )
     dock: str | None = Field(None, description=canvas.DOCK_DOC)
 
 
 class ArtifactUpdate(_Strict):
     id: str
+    revision: int | None = Field(None, ge=0)
+    edit: document.Edit | None = None
     state: Any = Field(None, description="New state, pushed into the live page.")
     caption: str | None = None
     resend: bool = Field(
@@ -106,8 +124,7 @@ class TableSend(_Strict):
     edit: TableEdit | bool | None = Field(
         None,
         description="Omit or false for view-only (filter/search/sort). "
-        "true or an object enables edits the person may make; Done submits "
-        "{columns, rows}.",
+        "true or an object enables edits. Send to Agent delivers changes to the grid.",
     )
     caption: str | None = Field(
         None, description="One line of Markdown shown above the card."
@@ -118,7 +135,7 @@ class TableSend(_Strict):
         min_length=1,
         max_length=artifacts.LABEL_MAX,
         pattern=r"^[^\n]+$",
-        description="Label on the Done button and on the collapsed card after submit.",
+        description="Legacy parameter, ignored. The host labels Send to Agent.",
     )
 
 
@@ -193,12 +210,19 @@ def register_artifact_ops(app: App) -> None:
             raise OpError("agents_only", "only an agent's session can do this")
         return reg.sessions[caller.log_id]
 
-    async def land(s, a, caption: str | None):
+    register_canvas_ops(app)
+    md.register(app)
+
+    async def land(s, a, caption: str | None, markdown: str = ""):
         """Checks, snapshot, probe, record; the snapshot goes when the probe fails."""
         run = asyncio.to_thread
         path = artifacts.draft_path(s.drafts, a.id)
         try:
-            artifacts.check(await run(path.read_text, encoding="utf-8"))
+            source = await run(path.read_text, encoding="utf-8")
+            if a.status == "live" and not a.canvas_version:
+                artifacts.check(source)
+            else:
+                artifacts.check_theme(source)
         except OSError as e:
             raise OpError("unreadable", f"cannot read the draft {path}: {e}") from e
         except ArtifactError as e:
@@ -209,6 +233,9 @@ def register_artifact_ops(app: App) -> None:
             )
         except files.FileError as e:
             raise OpError(e.code, e.message) from e
+        if a.status == "draft" or a.canvas_version:
+            stored = app.roots.state_root / "files" / rec["file_id"] / rec["name"]
+            await run(document.install_bridge, stored, source)
         url = files.url(rec["file_id"], rec["name"])
         landed = False
         watching = app.channels.subscribers(s.channel)
@@ -219,6 +246,11 @@ def register_artifact_ops(app: App) -> None:
                 raise ArtifactError(
                     "not_live", f"{a.id} was {a.status} while the new page was probed"
                 )
+            if a.status == "draft":
+                document.initialize(
+                    document_path(app, s, a.id), markdown, a.state, source
+                )
+                a.canvas_version = 1
             s.artifacts.land(a, rec["file_id"], rec["name"], caption, started)
             landed = True
         except ArtifactError as e:
@@ -238,50 +270,26 @@ def register_artifact_ops(app: App) -> None:
     # -- agents ------------------------------------------------------------------
     @r.op("artifact.create", ArtifactCreate, agent=True)
     async def create(p: ArtifactCreate, caller):
-        """Start an interactive page for the person: a decision to make, values
-        to tune, a form, a visualization to play with. Writes a working
-        skeleton and returns its path and text; edit that file with your Edit
-        tool, then artifact_send. The page talks to aegis through
-        `window.aegis`: `aegis.ready((state, theme) => ...)` runs once the host
-        has handed over the state and the theme's CSS variables;
-        `aegis.state(obj)` keeps state silently for you to artifact_read;
-        `aegis.emit(name, obj)` wakes you and leaves the page live;
-        `aegis.submit(obj, label)` wakes you with the answer and closes the
-        page, the card collapsing to `label`; `aegis.onState(fn)` hears your
-        artifact_update; `aegis.onStatus(fn)` hears `{status, refused}`, where
-        `refused` is `{code, message}` when the server refused the last submit
-        (the card shows the person the message), also on
-        `<html data-refused>`; `aegis.dictate(field, fn)` inside a click
-        dictates into a textarea, `fn` hearing loading, listening, finishing
-        and idle; `aegis.upload(file, onProgress)` puts a file of up to 100 MB
-        in your inbox, wakes you with its path and resolves to `{name, path,
-        mime, size}` (help_read artifacts, "Take dictation or a file").
-        Answers reach you as a user turn headed
-        `> from artifact:<id> · submit|<event>|upload|error · …` with the JSON in a
-        code block. Rules the checks cannot catch: an event name is one word,
-        `[a-z][a-z0-9_-]{0,31}`, never `submit`, `error`, `close` or `upload`; state,
-        event data and the submit's data are at most 64 KB each; at most 20
-        emits a minute; a submit's label is one line of at most 140
-        characters. Keep the skeleton's script tag and stylesheet link, or
-        drop the stylesheet for your own look."""
+        """Create a shared Markdown document. Write paths.md, paths.css
+        and paths.js, then artifact_send with id and revision=0. Use
+        aegis.state({response,view}) for silent saves. Only the person sends
+        answers. Use file_send for standalone files.
+        """
         s = own(caller)
         if p.state is not None:
             _sized(p.state, "state")
         a = s.artifacts.create(p.title, p.caption, p.state, write=False)
-        run = asyncio.to_thread
-        path = await run(artifacts.write_draft, s.drafts, a.id, p.title)
-        return {"id": a.id, "path": str(path), "html": artifacts.skeleton(p.title)}
+        a.markdown = True
+        return md.draft(s, a)
 
     @r.op("table.send", TableSend, agent=True)
     async def table_send(p: TableSend, caller):
-        """Land a built-in interactive table for the person. Pass columns and
-        rows, or a Markdown/HTML table; they get filter, search and sort.
-        Omit edit (or pass false) for a view-only table; pass true or an
-        object to let them edit cells and/or add or remove rows and columns
-        as you allow. Done submits {columns, rows} and collapses the card.
-        Returns the same shape as artifact_send (id, url, started, watching);
-        use artifact_read / artifact_update / artifact_close on the id. With
-        dock, the page also opens beside the transcript."""
+        """Create and publish a Markdown table artifact from columns and rows, Markdown
+        or HTML. Interactive supports search, filtering, sorting, copying
+        and the edit policy. Send reports changed cells and structure. Returns id,
+        revision and paths for artifact_read, artifact_update and
+        artifact_close. Pass dock for a pane.
+        """
         s = own(caller)
         edit = p.edit
         if isinstance(edit, TableEdit):
@@ -297,15 +305,18 @@ def register_artifact_ops(app: App) -> None:
             )
         except TableError as e:
             raise OpError(e.code, e.message) from e
-        a = s.artifacts.create(p.title, p.caption, state, write=False)
+        a = s.artifacts.create(p.title, p.caption, None, write=False)
+        a.markdown = True
         try:
-            await asyncio.to_thread(tables.write_draft, s.drafts, a.id, p.title)
+            draft = md.draft(s, a)
+            for key, text in tables.sources(p.title, state).items():
+                Path(draft["paths"][key]).write_text(text)
             if p.dock is not None:
                 try:
                     canvas.place(s.layout, a.id, p.dock, s.dockable)
                 except canvas.LayoutError as e:
                     raise OpError("bad_params", str(e)) from e
-            out = await land(s, a, p.caption)
+            out = draft | md.publish(s, a, 0, table=state)
         except Exception:
             # Nothing for the agent to edit: drop the draft on any failure.
             if a.id in s.artifacts.items and s.artifacts.items[a.id].status == "draft":
@@ -320,17 +331,9 @@ def register_artifact_ops(app: App) -> None:
 
     @r.op("artifact.send", ArtifactSend, agent=True)
     async def send(p: ArtifactSend, caller):
-        """Land the draft in your transcript. The page is checked and, when
-        the person's browser has this transcript open, run hidden there first:
-        a page that throws is refused with `page_error` and the message, and
-        nothing is shown, so edit the draft and send again. `started` is true
-        when the page ran, null when it landed untried (a script error then
-        reaches your inbox when someone opens it). `watching` says why: false
-        when no browser had your transcript on screen (the person will see
-        the card when they open your tab), true when one had it but did not
-        answer within 3 s. Only then write your message, which may refer to the card above
-        it, and end the turn with turn_end(needs_you) when the page asks
-        something. With dock, the page also opens beside the transcript."""
+        """Publish the three draft files at the given base revision. Pass revision=0 on
+        first publication. Use dock to place the card beside the transcript.
+        """
         s = own(caller)
         try:
             a = s.artifacts.get(p.id)
@@ -339,7 +342,7 @@ def register_artifact_ops(app: App) -> None:
         if a.status != "draft":
             raise OpError(
                 "not_draft",
-                f"{p.id} is {a.status}; artifact_update with resend to swap a live page",
+                f"{p.id} is {a.status}; use artifact_update for a live document",
             )
         # place() lets the page through before it has landed; a bad dock is
         # refused before anything is stored or probed.
@@ -348,7 +351,15 @@ def register_artifact_ops(app: App) -> None:
                 canvas.place(s.layout, a.id, p.dock, s.dockable)
             except canvas.LayoutError as e:
                 raise OpError("bad_params", str(e)) from e
-        out = await land(s, a, a.caption)
+        if a.markdown:
+            if "markdown" in p.model_fields_set or p.revision is None:
+                raise OpError(
+                    "bad_params",
+                    "Upgrade your client. Edit artifact.md and publish with revision=0. The draft is unchanged.",
+                )
+            out = md.publish(s, a, p.revision)
+        else:
+            out = await land(s, a, a.caption, p.markdown)
         if p.dock is not None:
             # Against the layout as it is now: the probe can take 3 s, and the
             # person may have moved a pane meanwhile. The page has landed, so a
@@ -359,31 +370,85 @@ def register_artifact_ops(app: App) -> None:
                 out |= {"docked": False, "reason": str(e)}
         return out
 
-    @r.op("artifact.read", ArtifactId, agent=True, access="read")
-    async def read(p: ArtifactId, caller):
-        """The page's status (draft, live, submitted, closed), its latest state,
-        its last 20 events, the submit's data and label, and `errors`: how
-        many script errors aegis heard after the first, which woke you and
-        was the only one to (a browser forwards a frame's first error only,
-        so a loop in one frame counts once at most). Wakes nobody."""
+    @r.op("artifact.read", ArtifactRead, agent=True, access="read")
+    async def read(p: ArtifactRead, caller):
+        """Read all three files at a published revision (latest by default), or read an
+        older HTML or Canvas record with its saved contributions.
+        """
         s = own(caller)
         try:
-            return s.artifacts.read(p.id)
+            a = s.artifacts.get(p.id)
+            if a.markdown:
+                with md.database(md.path_for(s, a)) as db:
+                    return md.snapshot(db, a, p.revision)
+            out = s.artifacts.read(p.id)
+            if s.artifacts.get(p.id).canvas_version:
+                doc = document.load(document_path(app, s, p.id))
+                canvas_snapshot = document.snapshot(doc, p.since, p.through)
+                out.update(canvas=canvas_snapshot, state=canvas_snapshot["state"])
+            return out
         except ArtifactError as e:
             raise _err(e) from e
 
     @r.op("artifact.update", ArtifactUpdate, agent=True)
     async def update(p: ArtifactUpdate, caller):
-        """Change a live page: push `state` into it, change its caption, or
-        with `resend` snapshot the edited draft again and swap the page (the
-        state carries over unless `state` is also given)."""
+        """Publish all three draft files using id and the base revision. Resolve
+        conflicts with the person. The edit, state, caption and resend
+        fields apply to historical records only.
+        """
         s = own(caller)
+        try:
+            a = s.artifacts.live(p.id)
+        except ArtifactError as e:
+            raise _err(e) from e
+        if a.markdown:
+            if p.revision is None or p.model_fields_set - {"id", "revision"}:
+                raise OpError(
+                    "bad_params",
+                    "Upgrade your client. Publish the three Markdown files with id and revision",
+                )
+            return md.publish(s, a, p.revision)
+        if p.edit is not None:
+            if (
+                p.revision is None
+                or p.resend
+                or p.caption is not None
+                or p.state is not None
+            ):
+                raise OpError(
+                    "bad_params", "A scoped edit needs its own revision and call"
+                )
+            _sized(p.edit.value, "value")
+            return apply_edit(
+                app,
+                s,
+                p.id,
+                p.revision,
+                artifacts.mint_id(),
+                "agent",
+                p.edit,
+            )
         if p.state is None and p.caption is None and not p.resend:
             raise OpError("bad_params", "nothing to change")
         if p.state is not None:
             _sized(p.state, "state")  # before a resend swaps the page
         try:
             a = s.artifacts.live(p.id)
+            if a.canvas_version and p.state is not None:
+                if p.revision is None or p.resend or p.caption is not None:
+                    raise OpError(
+                        "bad_params",
+                        "Canvas state updates require a revision and a separate call",
+                    )
+                return apply_edit(
+                    app,
+                    s,
+                    a.id,
+                    p.revision,
+                    artifacts.mint_id(),
+                    "agent",
+                    document.Edit(kind="state", block="component", value=p.state),
+                )
             if p.resend:
                 out = await land(
                     s, a, p.caption if p.caption is not None else a.caption
@@ -426,7 +491,8 @@ def register_artifact_ops(app: App) -> None:
     def page(p: PageRef):
         s = reg.open(p.log_id)
         try:
-            s.artifacts.get(p.artifact_id)
+            if s.artifacts.get(p.artifact_id).markdown:
+                raise OpError("markdown_host_only", "Use the Markdown host")
         except ArtifactError as e:
             raise _err(e) from e
         return s
@@ -434,6 +500,10 @@ def register_artifact_ops(app: App) -> None:
     @r.op("artifact.state", PageState, names=(("log_id", "session"),))
     async def state(p: PageState, caller):
         s = page(p)
+        if s.artifacts.get(p.artifact_id).canvas_version:
+            raise OpError(
+                "canvas_host_only", "Use the Canvas controls for this artifact"
+            )
         _sized(p.state, "state")
         try:
             s.artifacts.state(p.artifact_id, p.state, "page")
@@ -444,6 +514,10 @@ def register_artifact_ops(app: App) -> None:
     @r.op("artifact.emit", PageEmit, names=(("log_id", "session"),))
     async def emit(p: PageEmit, caller):
         s = page(p)
+        if s.artifacts.get(p.artifact_id).canvas_version:
+            raise OpError(
+                "canvas_host_only", "Use the Canvas controls for this artifact"
+            )
         s.check_lock()  # a person does not steer a workflow's node
         _sized(p.data, "data")
         try:
@@ -460,6 +534,10 @@ def register_artifact_ops(app: App) -> None:
     @r.op("artifact.submit", PageSubmit, names=(("log_id", "session"),))
     async def submit(p: PageSubmit, caller):
         s = page(p)
+        if s.artifacts.get(p.artifact_id).canvas_version:
+            raise OpError(
+                "canvas_host_only", "Use the Canvas controls for this artifact"
+            )
         s.check_lock()  # a person does not steer a workflow's node
         _sized(p.data, "data")
         try:
@@ -483,6 +561,10 @@ def register_artifact_ops(app: App) -> None:
         event, and the count comes first, so a refused file stays staged and
         reaches nobody. The page gets the record, for the person to see."""
         s = page(p)
+        if s.artifacts.get(p.artifact_id).canvas_version:
+            raise OpError(
+                "canvas_host_only", "Use the Canvas controls for this artifact"
+            )
         s.check_lock()  # a person does not steer a workflow's node
         try:
             s.artifacts.rate(p.artifact_id)

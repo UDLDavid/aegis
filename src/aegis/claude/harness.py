@@ -15,7 +15,7 @@ import os
 
 from ..harness import Launch, session_env
 from ..mcp_servers import by_ref
-from . import connection, login
+from . import connection
 from . import control
 from .control import Catalog
 from .process import (
@@ -102,8 +102,7 @@ class ClaudeSession:
             launch.stderr_path,
             launch.on_line,
             launch.on_exit,
-            # A connection's child has its own key and no Claude token.
-            env=login.with_token(env) if conn is None else env,
+            env=env,
             cgroup=launch.cgroup,
             via=launch.via,
         )

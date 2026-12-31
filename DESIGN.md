@@ -121,15 +121,16 @@ parser measured at under 0.4 MB/s cannot keep up with the reader
 
 **A sign-in drives the harness's own login, in a terminal that stores nothing.**
 When a turn fails to sign in, `SignIns` (`signin/core.py`, #946) runs the
-harness's login command (`data/sign-in.toml`: for Claude, `claude
-setup-token`) in a terminal from `Terminals.spawn_ephemeral`: its store keeps
-only the in-memory ring, it writes no `meta.json`, and it is never archived.
-The terminal's tap sees each chunk first: raw into a `pyte` screen
+harness's login command (`data/sign-in.toml`: for Claude, `claude auth login`)
+in a terminal from `Terminals.spawn_ephemeral`: its store keeps only the
+in-memory ring, it writes no `meta.json`, and it is never archived. The
+terminal's tap sees each chunk first: raw into a `pyte` screen
 (`signin/screen.py`), where the recipe's rules name the step and capture the
-URL or the token, and through `signin/mask.py` before the ring and browsers,
-so a token never reaches the pane, a transcript or the disk. aegis runs no
-OAuth itself. The card is a `sign_in` record upserted by its id; the code the
-person types goes to the PTY only, through ops no agent is given.
+URL, and through `signin/mask.py` before the ring and browsers, so a token
+never reaches the pane, a transcript or the disk. aegis runs no OAuth itself
+and keeps no credential. The card is a `sign_in` record upserted by its id;
+what the person types on an OpenCode card goes to the PTY only, through ops no
+agent is given, and a Claude login is answered in its own terminal.
 
 **The person's own Chrome pairs with the server, and its token opens one socket.**
 The extension (`src/aegis/extension/`, served zipped at
@@ -327,7 +328,16 @@ session collection keeps its scope (`gc.py`).
 server's open sessions, the same in every browser, so Close on any browser removes
 the tab everywhere and nothing accumulates in a browser. Which tab is focused and
 the order of the tabs belong to each browser (the URL hash and local storage); the
-server never sees them.
+server never sees them. In the standalone full client, `composeFull` owns two
+browser-local preferences for session tab orientation and left-list folding.
+The header moves its single list between the strip and a 232 px grid column,
+with the same order, actions, group folds and switcher. The header and
+connection banner span the grid. The view and its nested details panel stay
+in place. At widths up to 760 px the list uses the phone strip, and secondary
+canvas windows omit the header. Embedded mounts keep their layout and skip
+the standalone preferences. The active list axis controls drag placement and
+scrolling. A redraw keeps a drag while the source and its group still match.
+The list clears the drag on drop, drag end or a layout change.
 
 **A session's card is published when it changes, at most four times a second.**
 Status, handle, title, model and the agent's standing go out at once; activity,
@@ -489,6 +499,40 @@ without a log id included, and from the host's env: a server that itself runs
 inside a session does not hand its own lineage to a person's session, and a host
 cannot forge one. A variable that does not apply is absent, never empty. The
 help page `sessions` documents them as an interface for hooks.
+**A run is one blocking operation over a normal session.** `run`
+(`run_ops.py`) spawns a quiet session of an agent, sends one prompt through the
+same `Session.send` a person's message takes, waits for that turn's end, and
+reads the final assistant message from the fold. With a JSON Schema pasted
+into the prompt with one instruction, it parses the message (a lone fenced
+`json` block counts), validates it, and sends the error back in the same
+session up to `retries` times. Its exit code is the contract, so a failure
+returns as a result instead of raising: 10 for no message, 11 for no JSON, 12
+for a schema violation, 13 for a timeout, 14 for a failed harness or session.
+The CLI exits 2 if it rejects its arguments or schema, or cannot write the
+requested metadata file. It exits 15 if it cannot connect or the server refuses
+the request, for example because the agent is outside the caller's scope or
+the quota is closed. The CLI calls the operation on the server's
+websocket as the root's admin; agents call it as the tool `run`. A run inside a
+run carries its depth in `AEGIS_RUN_DEPTH`: the child's environment gets the
+next depth, the server reads it back from the session's tag for a tool call,
+and depth 4 is refused. A run's permission is the lowest of the agent's own,
+`--permission` and the caller's, and it cannot run the caller's own agent
+unless asked. It is a normal session for usage and the journal; it closes when
+the run ends, success or failure, unless `keep` is set.
+
+**An attestation is one command the server runs and signs.** `attest`
+(`attest.py`, `attest_ops.py`) resolves one subject once, from a ref, a PR, a
+tag or a file, and runs an alias from the `attest:` config block in a detached
+worktree under the state root with a whitelisted environment. It records the
+exit, duration and output hash, then signs the canonical
+`aegis-attestation/v1` document with the server's Ed25519 key. The session never
+reads the private key; agent authority comes from its session token, and
+independence is decided from the journal's commit row, whose `log_id` is the
+session that wrote the commit. A required independence with no author refuses,
+because unknown is not independent. A command that fails is still attested: the
+document records the non-zero exit, and the CLI exits non-zero after writing
+`FILE` and `FILE.sig`. `ssh-keygen -Y verify` is the check; `aegis attest verify`
+only wraps it.
 
 **A session's other MCP servers are composed at each start (#960).**
 `App.mcp_for` reads the config in force, so an edit applies at the next start:
@@ -543,7 +587,10 @@ streamed (`cursor/stream.py`).
 implements the same Process contract as a lightweight asyncio task with no idle
 PID. Real Bash children use the normal launcher, cgroup and process group.
 `web_agent/providers.py` supplies provider selectors and a common DOM observer
-for Gemini, DeepSeek, Qwen and ChatGPT. Qwen reads the matching rendered message's original Markdown rather than
+for Gemini, DeepSeek, Qwen and ChatGPT. `web_agent/terms.py` records each
+provider's terms assessment, and a blocked adapter is refused when an agent
+resolves, a session starts or resumes, and the Chrome bridge is asked to read
+its page; saved transcripts and stored sessions stay readable. Qwen reads the matching rendered message's original Markdown rather than
 Monaco's visual headers, line numbers and nonbreaking spaces; an editor without
 its original source is not executable. Send readiness includes stable
 coordinates after instant scrolling. No provider branch enters Session's turn
@@ -595,21 +642,29 @@ manual results and precede the next composer task. Extra MCP
 transports, automatic web artifact import and provider-specific research events
 remain outside this first implementation.
 
-**Claude Code signs in with a token nobody refreshes.** Claude Code processes
-sharing one stored sign-in race to refresh its single-use token, and the losers
-are logged out. So every Claude Code process the server starts as itself
-(sessions, recaps, side notes) gets `CLAUDE_CODE_OAUTH_TOKEN` from a 0600 file
-(`claude/login.py`), read at each spawn, unless the server's environment or the
-pool file already sets it. A session with a connection is the exception: it runs
-on its endpoint's key, gets none of the four Anthropic variables it would
-inherit, and, when isolated, links no `.credentials.json` (`claude/connection.py`). A turn that fails to sign in (`Result.auth_failed`)
-raises one card, in the first failing session's transcript, which every later
-failure joins. Its field goes to the person-only `claude.token` operation, which
-checks the shape, asks Claude Code itself with one `claude -p` in a scratch
-config directory, writes the file and restarts the sessions on the card. aegis
-runs no step of the OAuth flow. The usage endpoint refuses that token, so each
-turn's `rate_limit_event` (`stream.RateLimit`) feeds `QuotaService.observe`, and
-once one has, an unauthorized fetch no longer marks the gauges failed.
+**Claude Code signs in with its own login.** aegis never collects, stores,
+reads or passes on a Claude.ai credential or session token. The sign-in card
+runs the published `claude auth login` in a terminal that stores nothing on
+disk; the person approves in the browser and types any code into that terminal,
+and Claude Code writes and refreshes its own credential. A turn that fails to
+sign in (`Result.auth_failed`) raises one card, in the first failing session's
+transcript, which every later failure joins. When the login's screen reports
+success, the card restarts the sessions on it. The card has no token field, no
+probe and no aegis-owned file; a server whose environment already sets
+`CLAUDE_CODE_OAUTH_TOKEN` or an API key passes it to its children unchanged.
+A session with a connection is the exception: it runs on its endpoint's key,
+gets none of the four Anthropic variables it would inherit, and, when
+isolated, links no `.credentials.json` (`claude/connection.py`).
+Cursor token counts estimate observed ACP traffic at one token per four
+characters. The context gauge estimates cumulative observed traffic, and
+usage prices each turn's observed traffic at the underlying model's API
+list rates when available. Neither estimate supplies a quota reading.
+
+Claude quota comes from the client's `get_usage` control request and its
+`rate_limit_event` stream. Cursor reports unknown. OpenCode Go uses the installed
+CLI's Console workspace limits, then the documented read-only Go usage endpoint
+with the active Go key when the CLI supplies no windows. The observation carries
+its source and timestamp. A Console workspace reading has no Go key identity.
 
 **A pool is an account, and a session may name another than its harness's.**
 `quota:` guards, gauges, notices, cooling and billing ask a session's pool,
@@ -989,6 +1044,13 @@ A person's rejection of the plan wakes the main agent as an ending does, and
 a person's gate opening or passed wakes it as news with nothing to answer: a
 record that tells news older logs never told carries `tell`, so a restart on
 an old log stays quiet.
+A run stuck on room wakes the main agent as news too: every step that wants to
+start has no room and nothing else can change that (no command or running leaf
+in it or in a run holding the slots, nothing open to answer, and no session of
+the run or holding the slots at work), which a session kept for a later step
+can cause and _close_spent cannot free. It stands a few seconds first, because
+a retry or a closing session moves a run on the next pass, and its `stuck`
+record names the full counter and its holders.
 Answers are records too, and a failed branch keeps its cap slot until it is
 retried or skipped. The answers only a person gives (a `by: person` gate,
 applying or rejecting an edit, approving, handing a gate over) are operations
@@ -1141,10 +1203,22 @@ idle: `cascade.classify` reads the harness's error text, a fall cools the model
 (or, for Claude Code's usage limit, the whole pool) and picks the next model
 below it, and the session switches with `configure`, records a `cascade` row
 and sends a continue prompt under an `aegis:cascade` header in the same turn, so `turn_ended`, a queue task and
-a workflow node see one turn ending with the last model's answer. Stop and close
-cancel a fall still switching and end the turn once; shutdown cancels it and
-leaves the turn working, so the next boot continues it. It never wraps to the
-top. The cooling table is in memory per server; one timer at its earliest
+a workflow node see one turn ending with the last model's answer.
+
+A quota or rate-limit failure is not an availability failure. `Fall.quota`
+marks it, and the turn may only continue on a model that `cascade.same_quota`
+proves draws on the failed model's pool; an OpenCode free model names no pool,
+so its quota is ambiguous and the turn stays on the model that failed, with a
+`cascade_blocked` row. That is the SCOPE-2 rule (CONSTITUTION.md): aegis may
+display a harness's quota, not pool it or switch to another quota to continue
+a task. A 5xx, an overload, a timeout or a model the provider no longer serves
+still falls across the cascade, and a new start or an explicit `/model` may
+choose any model because neither continues the failed turn. A restart replays
+a cut turn on its own model, and `App.on_quota` continues a gated session on
+the model it stopped on, so none of these paths picks another quota. Stop and
+close cancel a fall still switching and end the turn once; shutdown cancels it
+and leaves the turn working, so the next boot continues it. It never wraps to
+the top. The cooling table is in memory per server; one timer at its earliest
 end calls `App._release_held`, the same release `on_quota` ends with, so held
 queue tasks, schedule ticks and workflow nodes start when a model is free again.
 
@@ -1170,6 +1244,14 @@ turn. The fall starts the leg and model `cascade_leg` named, with no second
 pick. A later fall carries the original task, read out of the handoff opening.
 The card's
 `cascade.next` lists the legs left.
+A workflow node's own `retries` is another same-task start, so it follows the
+same rule. A node whose turn failed on a quota keeps the model it failed on:
+`NodeState.retry_model` is recorded with the retry and folded from the run log,
+and `_spawn_node` gives that one model to `start_spec`, which holds while it
+cools instead of taking the cascade's next model. A judge retried after a quota
+failure is pinned the same way. A non-quota failure keeps the ordinary cascade,
+and a manual retry or an edit clears the pin, because those are explicit
+choices.
 
 **A link federates two servers** (#985). One socket, opened by the near server,
 carries both directions: the near server sends calls and subscriptions and reads
@@ -1517,14 +1599,18 @@ never the viewport, because the landing page applies the same rules to a window
 that sits inside a page.
 
 **Codex asks its own account service about ChatGPT quota.** `quota.codex`
-registers beside the other providers and uses the file-backed ChatGPT login's
-account metadata to identify the subscription. A short `CodexProcess` probe
-asks `account/rateLimits/read` without a thread or inference, letting Codex
-handle OAuth and refresh. The existing quota service runs the blocking wrapper
-off the event loop, caches readings and reports failures. The payload's actual
-window duration maps the five-hour and weekly kinds, independent of whether
-they are primary or secondary. The `codex` bucket wins over the legacy view;
-other model buckets are not combined. Keyring-only detection is deferred.
+registers beside the other providers and asks the installed app-server
+`account/read` (without refreshing) for the login and `account/rateLimits/read`
+for the windows, in one short `CodexProcess` probe that opens no thread and
+runs no inference. Codex owns authentication and refresh; aegis reads no
+credential or account file. The account identity is the email the app-server
+reports, hashed before it reaches the wire; a null email leaves it unknown,
+and a shared cache reading is adopted only for the same reported account. The
+existing quota service runs the blocking wrapper off the event loop, caches
+readings and reports failures. The payload's actual window duration maps the
+five-hour and weekly kinds, independent of whether they are primary or
+secondary. The `codex` bucket wins over the legacy view; other model buckets
+are not combined.
 
 **A quota projection runs at the current rate.** `quota.projection.Projector`
 keeps, per billing and window kind, an exponentially weighted rate of the
@@ -1548,10 +1634,10 @@ opens it under the row. Usage shows the quota the session spends, matched on the
 its model names. The panel's width and whether it is collapsed
 (`data-side=closed`) belong to the browser, in localStorage, as the theme does.
 
-**One page for every screen.** A phone gets the desktop's markup. Below 760 px
-one CSS block wraps the tab bar onto its own row, turns the side panel into a
-drawer (`data-side=open`, opened by the panel button), shows the monitor card as a
-sheet over that drawer, stacks the Fleet band and draws each archive row as two
+**One page for every screen.** A phone gets the desktop's markup. At 760 px
+and below the header uses its one-row strip and phone menu. The side panel
+becomes a drawer (`data-side=open`, opened by the panel button), and the monitor
+card appears as a sheet over it. The Fleet band stacks and each archive row takes two
 lines with Reopen beside them, a tap on the row reading it; under `(pointer: coarse)` touch
 targets grow to 44 px and Enter in either composer, a session's or the new tab's, adds a line. The navigator's
 buttons are the exception: they draw at 34 px and take a tap 44 px tall
@@ -1772,7 +1858,7 @@ its card can Dock and the canvas can recover it from the person's row after a
 reload. Each harness is started with read access to its inbox, and a chunk's
 bytes never reach the log (`attachments.py`).
 
-**An artifact is a sent page with a way back, and the way back is the bridge.**
+**Historical HTML artifacts use the original bridge.**
 An agent's interactive page (`artifacts.py`, `artifact_ops.py`) is served and
 framed exactly like a sent HTML file, so its script runs in an opaque origin
 that the websocket refuses. Its only path to the server is `postMessage` to
@@ -1783,8 +1869,8 @@ the probe's answer is the fifth operation and names no artifact. Every payload
 is capped (state and data by size, a label by length, an error by truncation
 on both the wake and the probe) and emits are rate-limited, because the page
 is agent-written code whose answers land in the agent's context and on disk.
-A page's answer reaches the agent through the inbox like a monitor's wake, so
-a click mid-turn is held. A page lands only after the static checks and, when
+A historical artifact's answer reaches the agent through the inbox like a
+monitor's wake, so that submission is held mid-turn. A page lands only after the static checks and, when
 a browser has the transcript open, a hidden run there (`Board.probe`): a page
 that throws is a tool error, not a card; with no browser open it lands with
 `started` unset, and the first browser to mount it reports an error to the
@@ -1793,11 +1879,107 @@ Phone width toggle (`entries.phoneButton`): it narrows the frame to 390 px so
 the page's own media queries answer as on a phone, and the choice is a
 per-tab set of artifact ids, so every frame of one page agrees and a redrawn
 stage keeps it. It is client-only; agents are told to lay pages out for both
-widths because the person will look at both. `table.send` (#928) is the same
-bridge with a built-in page (`tables.py`, `client/js/table-artifact.js`): the
-agent passes columns and rows (or Markdown/HTML) and an optional edit policy;
-aegis writes the draft and lands it in one call, so filter/search/sort (and
-edits the policy allows) do not need a hand-rolled artifact.
+widths because the person will look at both.
+
+**New tables are ordinary Markdown documents.** `tables.py` generates an
+HTML table in the source, copies the packaged stylesheet and embeds the
+grid program from `client/js/table-artifact.js`. A separate SQLite row
+holds the edit policy. The server validates the frozen response against
+that policy and the source revision. Markdown rendering followed by HTML5
+parsing selects the same single `table.tbl-data` as Interactive. The source
+supplies headings and initial rows, including on a send immediately after
+a reset. Column ids, types and permissions stay bound to the original
+schema. Search, filters and sorting stay in
+interaction state. Only columns and rows enter the response.
+
+**The Markdown editor prototype runs separately.** The static demo
+(`scripts/demo/markdown-artifact.html`) keeps three CodeMirror buffers and
+records line separators with undo history. Rich Edit uses source offsets for
+inert HTML previews. Interactive creates a fresh opaque-origin frame for the
+whole document. Only the three buffers enter local storage. The demo has no
+agent bridge and no entry in the application.
+
+**New artifacts use Markdown.** Creation returns three working paths and
+revision zero. Publishing with an older one-path client is refused. The session board owns its lifecycle.
+`markdown_artifacts.py` stores immutable source revisions and interaction
+versions in SQLite under the session's state directory. A revision check
+and the three texts commit together. The agent's editable files stay
+separate from published snapshots. Publication appends reconciled
+state in the same transaction. Form answers survive ordinary prose and CSS
+changes. A different program or incompatible form starts with empty state.
+Generated grids use the stored policy and both source grids. They match
+columns by id and rows by unique locked values (the first source column
+when all are editable). Changed cells and ambiguous rows take source
+values. Where policy permits, an unchanged row deleted in Interactive
+stays deleted and uniquely identifiable additions follow the source rows.
+A malformed grid publishes empty state. A private SQLite row retains the
+previous source revision number and interaction until repair. A program
+change clears that row. Repair validates the old response, merges against
+the repaired grid and validates the result. This also works for immutable
+copies of older grid programs.
+A pending review from an older server is replayed from the last confirmed
+version on first access. Frozen sends still refer to the original versions.
+Agent publications notify the existing card through an `artifact_markdown` transcript record. An idle card
+reloads the snapshot. A focused editor or pending write keeps its base and
+shows the new revision until the person loads it or resolves a conflict.
+
+`markdown-card.js` orders pending edits and human send requests in tab
+storage. Each send keeps its own files and state. While local grid saves
+are pending, the client can follow the captured state through consecutive
+server reconciliations to a specific interaction version. The files must
+still match the gesture. Conflict recovery drops this allowance and replays
+the queue from its confirmed source. A changed snapshot then requires a new
+gesture. Only competing writes require a choice between the local
+draft and the published version. Interactive waits for queued source
+saves before mounting with the confirmed state.
+Only Interactive has a scriptable, opaque frame. Its parser-first
+bootstrap posts state, capture confirmations and trusted keyboard events
+in order. The host checks the active window and its capability. The
+session-scoped receipt binds a request to file revisions, answer version
+and staged attachments before ordinary session delivery. The receipt keeps
+the validated response. Only the changes in the three sources and submitted
+answers enter the agent prompt. The baseline is the most recent accepted
+send for that artifact, including sends on the same revision, or the
+initial sources and supplied answers. Generated tables use the initial
+grid as their first answer baseline. On structural edits, align the old
+cells by column id, match surviving rows, then compare individual values.
+With the same Markdown source, equal-length grids retain their row
+positions if Interactive forbids row replacement. Otherwise prefer the
+alignment preserving the most locked cells, then the most shared cells,
+with positional matches winning ties. When the Markdown changes, Source
+and Rich Edit can redefine any cell, so compare all surviving columns
+without treating the Interactive policy as a constraint on source edits. Row offsets
+refer to the prior grid and cell paths use the new columns.
+Source excerpts are bounded and
+identify the immutable revision on overflow. A retry reuses the saved
+message even if another send has since succeeded. Diffing and receipt
+writes run off the event loop. An immediate SQLite transaction serializes
+the nonce check and reservation. The transcript
+also records the message nonce, so a restart between acceptance and receipt
+confirmation can replay the request without repeating the message.
+
+**Existing Canvas documents remain editable until closed.** The record
+identifies the format. Closed Canvas and Markdown cards can read snapshots
+without enabling the live editing and delivery operations.
+Canvas stores attributed, revisioned edits in a per-artifact document.
+Transcript notifications carry the revision, and mounted editors use it to
+read ordered operations. Text ranges rebase against intervening edits. The
+editor keeps a send and any later edits in order during a disconnect.
+Human sends capture a revision and a nonce and use the same path as a chat
+message. The send record carries the nonce across a restart. The host owns the
+editor, region overlay and Send action. The component runs in the existing HTML
+sandbox and may propose state and targets through the bridge. For Alt+Enter
+in that sandbox, the Canvas preview response runs a capture listener before
+author scripts. It binds native methods before author code can change them
+and keeps a random capability in its closure. The host pins the first
+capability from the fresh preview window, and checks it and frame focus
+before it calls the same send function as the host controls. Shortcut and
+state messages use the same posted-message queue, so preceding state
+proposals enter the document edit queue first. Replacing a component mounts
+a fresh preview window and preserves the editor. The original component's
+listener cannot observe keys in a nested document, and component-initiated
+navigation cannot replace the mounted window's capability. Ordinary HTML
+file previews keep their existing bridge and sandbox.
 
 **A secret crosses between an agent and a person without a transcript holding
 it.** `secret.send` reads the agent's file on the server, keeps a random pad of
@@ -1823,8 +2005,14 @@ calls the menu's checks (`retarget`, `dropDetached`, `unbarHidden`) from its
 own redraw path. An item's `run` is called after the menu closes, so a dialog
 it opens or the focus it moves is not fought by the menu.
 
+Reply chips use the transcript's menu provider to insert text at the
+composer's selection. The full client also offers the New session form
+with the chip text as its prompt. The full transcript treats the visible
+reply row as its last row for keyboard navigation. Tab cycles its chips
+when the row is selected and focus is on the transcript or one of its chips.
+
 **A page proposes what the person points at; only the host acts on it.** Every
-HTML preview, a sent page's, a Files page's and an artifact's, is served with a
+stored HTML preview, including a historical artifact, is served with a
 `<script src="/static/js/pagepoint.js">` added before its `</body>`
 (`web.inject_point`); a download is the file's own bytes. A tag, not the script
 inline, because previews are cached as immutable and the static script follows
@@ -1844,6 +2032,16 @@ and passes a download through as one. A page whose own CSP blocks the script
 simply has no menu. Comments on files and pages live in
 the browser's storage until sent, and the server never sees them
 (`client/js/comments.js`).
+
+**Visual marks carry file addresses.** The annotation tray stores normalized
+coordinates, a sheet number for PDFs, or an HTML element's CSS locator.
+`annotation_view` resolves that file within the caller's root and renders the
+marked place at a fixed size in headless Chromium. HTML crops use an offline
+context with scripting disabled. Chromium gets the document and local styles,
+images, fonts and media through an intercepted origin. Asset paths resolve
+against the requested file or stylesheet and pass the Files guard. For PDFs it uses the
+installed pdf.js bundle and exposes the resolved document and bundle to that
+browser context for the duration of the render.
 
 **A card's Open shows its file or its page over the transcript, and a page
 runs in one place.** The viewer (`client/js/viewer.js`) covers the session's
@@ -1971,6 +2169,12 @@ the JS heap is read after a forced collection: single samples moved 40 to
 samples are worse than base's in 90% of their pairs. A regression is a warning a reader
 has to weigh.
 
+Pi sessions load an Aegis extension through Pi's native provider API. For
+the Anthropic provider, it exposes developer API keys only and checks the
+resolved key and authentication headers at request time. Pi continues to
+manage credential storage and send requests. Each RPC child confirms that
+the provider policy is active before Aegis sends it a prompt.
+
 **A harness version outside the tested range asks a person and tells everyone
 else.** Each release ships `data/tested-harnesses.toml`, a min and a max per
 harness that the canary passed at. `Session._check_version` reads the binary's
@@ -2003,8 +2207,24 @@ The `model-ranking` workflow publishes one public snapshot: daily Artificial
 Analysis scores and hourly models.dev provider offers. Each instance downloads
 it every 15 minutes, validates before atomic replacement and retains its last
 good file offline. Benchmark and provider refresh timestamps are independent.
+Packaged, downloaded, cached and override snapshots use the same source
+declarations. An individual value can name its source in `sources`, overriding
+the record or catalogue declaration. Values without a single identifiable source
+are unknown. The retrieval URL locates the snapshot.
 `models.catalog` reads advertised provider offers without logins; `models.list`
 continues to probe installed harnesses for locally usable models and prices.
+Catalogue and browse results prefer the exact model ID. An offer can then
+link to a canonical benchmark ID or a declared benchmark alias using a sourced
+association. Conflicting aliases without a canonical record leave the offer
+unranked. A join preserves the offer association source and, when needed, the
+benchmark alias source.
+The `aa` association declares its own source in `sources.aa`. Historical
+snapshots with an uncredited Artificial Analysis mapping can use the packaged
+record when both the model ID and alias agree. The current snapshot date does
+not describe those packaged values. Historical models.dev offer prices come
+from the declared catalogue. Provider documentation URLs do not identify
+the source of those prices, and a legacy false tool flag may reflect a
+missing input. Free status follows the two sourced list prices.
 Catalogue data never grants credentials, quota or launch permission.
 
 The dedicated Models page joins the shared snapshot with local harness models
@@ -2065,3 +2285,15 @@ third, the supervisor ends the harness and active traced invocations and
 uses the worker exit path to report failure. Session metadata preserves the
 strike IDs. Direct writes, unsupported native tool paths and ambiguous
 trace rows remain reconciliation observations.
+
+
+## Offline release archives
+
+The tag workflow builds distributions once. The wheelhouse job selects
+compatible, hashed runtime wheels from that commit's lock and packages them
+with the exact Aegis wheel, an install guide and a component inventory.
+The archive is the input to the socket-denied pip test. GitHub publication
+requires signed provenance for the tested archive and checksum.
+PyPI keeps its own trusted-publishing job and
+receives the original wheel and sdist. A separate read-only PR workflow
+checks current code and fixed historical wheel and lock pairs.

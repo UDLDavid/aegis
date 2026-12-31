@@ -48,6 +48,7 @@ from . import attachments, cache, harness_versions, launch as launching, restart
 from . import layout as canvas
 from .artifacts import ArtifactError, Board
 from .claude.connection import KeyProblem
+from .cascade import Step, classify
 from .claude.control import Catalog
 from .claude.process import ControlError
 from .claude.stream import (
@@ -74,6 +75,7 @@ from .harness import (
     Process,
     harness_for,
     isolated_dirs,
+    terms_refusal,
 )
 from .meta import MetaStore
 from .names import default_title
@@ -234,12 +236,12 @@ class Host:
         or None when nothing does (registry.py)."""
         return None
 
-    def cascade_next(
-        self, session: "Session", text: str
-    ) -> tuple[str | None, float] | None:
+    def cascade_next(self, session: "Session", text: str) -> Step | None:
         """A turn of a cascade failed with ``text`` (cascade.py): None when it
-        stays; else the model it falls to, None when none is left, and the
-        time the failed model cools until."""
+        stays; else the step it takes, naming the model it falls to (None when
+        none is left) and the time the failed model cools until. A step with
+        ``blocked`` set may not fall because the next model draws on another
+        quota (SCOPE-2)."""
         return None
 
     def cascade_leg(self, session: "Session") -> tuple[int, str] | None:
@@ -272,7 +274,7 @@ class Host:
         """The harness compacted the session's context."""
 
     def sign_in_failed(self, session: "Session") -> None:
-        """A turn failed because the harness could not sign in (claude/login.py)."""
+        """A turn failed because the harness could not sign in (signin/core.py)."""
 
     def rate_limit(self, session: "Session", windows: dict) -> None:
         """The harness reported the account's usage windows (quota/claude.py)."""
@@ -679,6 +681,10 @@ class Session:
         # Why the last turn failed (an API error, not an interrupt), or None:
         # a queue fails its worker's task on it rather than completing it.
         self.turn_failed: str | None = None
+        # Whether that failure was a quota or rate limit (``Fall.quota``). A
+        # workflow retry reads it, so a quota-bound failure stays on its model
+        # instead of picking the next model on another quota (SCOPE-2).
+        self.quota_blocked = False
         self.worker = worker
         # No tab until its turn ends (#386); a card in the Fleet meanwhile.
         self.quiet = quiet
@@ -1100,6 +1106,14 @@ class Session:
         return {k: v for k, v in found.items() if v}
 
     async def _start_process(self) -> None:
+        if refusal := terms_refusal(self.spec.harness):
+            self._record(
+                {
+                    "kind": "harness_error",
+                    "text": f"This session cannot start: {refusal}",
+                }
+            )
+            raise OpError("terms_blocked", refusal)
         if self.pin_limit:
             raise OpError("lock_strike_limit", file_lock_native.LIMIT_MESSAGE)
         self._generation += 1
@@ -1554,6 +1568,7 @@ class Session:
         *,
         through_lock: bool = False,
         by_person: bool = False,
+        canvas_nonce: str | None = None,
     ) -> None:
         """Send ``text`` to the harness. With files ``attached``, ``text`` is
         the typed text plus their paths, and ``typed`` what the person wrote,
@@ -1562,7 +1577,9 @@ class Session:
         if not through_lock:
             self.check_lock()
             self.check_handed_off()
-        await self._send(text, typed, attached, by_person=by_person)
+        await self._send(
+            text, typed, attached, by_person=by_person, canvas_nonce=canvas_nonce
+        )
 
     async def _send(
         self,
@@ -1572,6 +1589,7 @@ class Session:
         *,
         steered: bool = False,
         by_person: bool = False,
+        canvas_nonce: str | None = None,
         inbox: list[dict] | None = None,
     ) -> None:
         if self.spec.model_selector:
@@ -1616,6 +1634,8 @@ class Session:
         record: dict = {"kind": "send", "text": text}
         if inbox:
             record["inbox"] = inbox
+        if canvas_nonce:
+            record["canvas_nonce"] = canvas_nonce
         if attached:
             record |= {"typed": typed or "", "files": attached}
         if steered:
@@ -1835,6 +1855,8 @@ class Session:
             "recap",
             "peek",
             "artifact_state",
+            "artifact_canvas",
+            "artifact_markdown",
             "artifact_event",
             "secret_gone",
             "name",
@@ -1957,7 +1979,11 @@ class Session:
                     self._cache_before = None
                     self._turn_message_cache = 0
             usage = getattr(ev, "usage", None)
-            if (
+            estimated_context = getattr(ev, "context_tokens", None)
+            if usage is not None and estimated_context is not None:
+                changes["context_tokens"] = estimated_context
+                changes["turn_tokens"] = [usage.input, usage.output]
+            elif (
                 usage is not None
                 and getattr(ev, "parent", None) is None
                 and not isinstance(ev, Result)
@@ -2206,13 +2232,25 @@ class Session:
         """Hand a failed turn of a cascade to the host; True when the session
         falls to its next model, which continues this same turn."""
         c, model = self.spec.cascade, self.spec.model
+        # A new result clears what the last turn's failure left behind, so a
+        # workflow retry reads only this turn's quota state.
+        self.quota_blocked = False
         if not ev.is_error or not c or model not in c or interrupting:
             return False
         error = ev.error_text or ev.subtype
+        fall = classify(self.spec.harness, error)
+        self.quota_blocked = bool(fall is not None and fall.quota)
         answer = self._host.cascade_next(self, error)
         if answer is None:
             return False  # an error that stays: the turn ends as before
-        to, until = answer
+        if answer.blocked:
+            # SCOPE-2: a quota failure may not continue on another quota. The
+            # cascade is not exhausted; the next model is on another quota.
+            self._record(
+                {"kind": "cascade_blocked", "error": error, "why": answer.blocked}
+            )
+            return False
+        to, until = answer.model, answer.until
         if to is None:
             leg = self._host.cascade_leg(self)
             # A handoff the agent asked for in this turn is not ours to
@@ -2241,7 +2279,7 @@ class Session:
             return False
         self._fall_stop, self._fall_to = False, to
         self._falling = asyncio.get_running_loop().create_task(
-            self._fall({"from": model, "to": to, "error": error, "until": until})
+            self._fall({"from": model, "to": to, "error": error, "until": answer.until})
         )
         return True
 

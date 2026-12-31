@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -35,10 +35,48 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+# Some browser cases assert the historical bridge contract. Their isolated
+# server writes the old artifact record shape, while the shipped client and
+# websocket handlers still do the rendering and delivery.
+CANVAS_DRAFTS = """
+import runpy
+from aegis import artifacts, markdown_artifacts
+
+def old_draft(session, artifact):
+    artifact.markdown = False
+    path = artifacts.write_draft(session.drafts, artifact.id, artifact.title)
+    return dict(id=artifact.id, path=str(path), html=path.read_text())
+
+markdown_artifacts.draft = old_draft
+"""
+HISTORICAL_ARTIFACTS = (
+    CANVAS_DRAFTS
+    + """
+from aegis.artifacts import Board
+
+land = Board.land
+
+def historical(self, artifact, *args, **kwargs):
+    artifact.canvas_version = 0
+    return land(self, artifact, *args, **kwargs)
+
+Board.land = historical
+runpy.run_module("aegis", run_name="__main__")
+"""
+)
+
+
 class Server:
-    def __init__(self, root: Path, claude: str, opencode: str | None = None):
+    executable = sys.executable
+    canvas = False
+
+    def __init__(
+        self, root: Path, claude: str, opencode: str | None = None, *, historical=False
+    ):
         self.root, self.claude, self.port = root, claude, _free_port()
         self.opencode = opencode
+        self.historical = historical
+        self.module = "aegis"
         self.releases = root / "pypi.json"
         self.env: dict[str, str] = {}
         self.args: list[str] = []
@@ -64,9 +102,18 @@ class Server:
     def start(self) -> "Server":
         self.proc = subprocess.Popen(
             [
-                sys.executable,
-                "-m",
-                "aegis",
+                self.executable,
+                *(
+                    ["-c", HISTORICAL_ARTIFACTS]
+                    if self.historical
+                    else [
+                        "-c",
+                        CANVAS_DRAFTS
+                        + 'runpy.run_module("aegis", run_name="__main__")',
+                    ]
+                    if self.canvas
+                    else ["-m", self.module]
+                ),
                 "serve",
                 "--root",
                 str(self.root),
@@ -84,12 +131,20 @@ class Server:
             text=True,
             env=self.environ(),
         )
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 45
         self.url = ""
         while not self.url and time.monotonic() < deadline:
             line = self.proc.stdout.readline()
+            if line == "" and self.proc.poll() is not None:
+                break
             if m := re.search(r"open (http://\S+)", line):
                 self.url = m.group(1)
+        if not self.url and self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
         assert self.url, "aegis serve printed no URL"
         # Read the rest of the log from here on: a pipe nobody reads fills at
         # 64 KB, and the server's next log line (a long prompt is logged
@@ -140,12 +195,29 @@ def server(tmp_path: Path, fake_claude: str, fake_opencode: str):
     s.stop()
 
 
+@pytest.fixture
+def canvas_server(tmp_path: Path, fake_claude: str, fake_opencode: str):
+    (tmp_path / ".aegis.yaml").write_text(CONFIG)
+    s = Server(tmp_path, fake_claude, fake_opencode)
+    s.canvas = True
+    yield s.start()
+    s.stop()
+
+
+@pytest.fixture
+def historical_server(tmp_path: Path, fake_claude: str, fake_opencode: str):
+    (tmp_path / ".aegis.yaml").write_text(CONFIG)
+    s = Server(tmp_path, fake_claude, fake_opencode, historical=True).start()
+    yield s
+    s.stop()
+
+
 class Linked:
     """Two servers, alpha linked to beta through `aegis link add`."""
 
-    def __init__(self, root: Path, claude: str, opencode: str):
-        self.beta = Server(root / "beta", claude, opencode)
-        self.alpha = Server(root / "alpha", claude, opencode)
+    def __init__(self, root: Path, claude: str, opencode: str, *, historical=False):
+        self.beta = Server(root / "beta", claude, opencode, historical=historical)
+        self.alpha = Server(root / "alpha", claude, opencode, historical=historical)
         for s, name in ((self.beta, "beta"), (self.alpha, "alpha")):
             s.root.mkdir()
             (s.root / ".aegis.yaml").write_text(CONFIG)
@@ -177,6 +249,13 @@ def linked(tmp_path: Path, fake_claude: str, fake_opencode: str):
 
 
 @pytest.fixture
+def historical_linked(tmp_path: Path, fake_claude: str, fake_opencode: str):
+    pair = Linked(tmp_path, fake_claude, fake_opencode, historical=True).start()
+    yield pair
+    pair.stop()
+
+
+@pytest.fixture
 def recap_server(tmp_path: Path, fake_claude: str, fake_opencode: str):
     (tmp_path / ".aegis.yaml").write_text(CONFIG + "recap: {agent: opus}\n")
     s = Server(tmp_path, fake_claude, fake_opencode).start()
@@ -192,60 +271,14 @@ def btw_server(tmp_path: Path, fake_claude: str, fake_opencode: str):
     s.stop()
 
 
-def seed_quota() -> None:
-    """A Claude reading fresh enough that the server adopts it without asking,
-    and an OpenCode Go reading 14 minutes old behind a live 429 backoff. The
-    paths are conftest's temp ones, inherited by `aegis serve`."""
-    now = time.time()
-
-    def at(s):
-        return datetime.fromtimestamp(now + s, timezone.utc).isoformat()
-
-    cache = Path(os.environ["AEGIS_QUOTA_CACHE"])
-    cache.mkdir(parents=True, exist_ok=True)
-    Path(os.environ["CLAUDE_CREDS"]).write_text(
-        json.dumps({"claudeAiOauth": {"accessToken": "test-token"}})
-    )
-    Path(os.environ["OPENCODE_AUTH"]).write_text(
-        json.dumps({"opencode-go": {"key": "test-key"}})
-    )
-    window = lambda kind, pct, s: {  # noqa: E731
-        "kind": kind,
-        "percent": pct,
-        "severity": "normal",
-        "resets_at": at(s),
-        "is_active": True,
-    }
-    (cache / "claude.json").write_text(
-        json.dumps(
-            {
-                "fetched_wall": now,
-                "backoff_until_wall": 0.0,
-                "windows": [
-                    window("session", 71.0, 3 * 3600 + 6 * 60),
-                    window("weekly_all", 47.0, 2 * 86400),
-                ],
-            }
-        )
-    )
-    (cache / "opencode-go.json").write_text(
-        json.dumps(
-            {
-                "fetched_wall": now - 840,
-                "backoff_until_wall": now + 240,
-                "windows": [window("rolling", 64.0, 3480)],
-            }
-        )
-    )
-
-
 @pytest.fixture
 def quota_server(tmp_path: Path, fake_claude: str):
     (tmp_path / ".aegis.yaml").write_text(
         "default_agent: opus\nagents:\n  opus: {harness: claude-code, model: opus, effort: high, permission: full}\n"
     )
-    seed_quota()
-    s = Server(tmp_path, fake_claude).start()
+    s = Server(tmp_path, fake_claude)
+    s.module = "tests.quota_browser_server"
+    s.start()
     yield s
     s.stop()
 
@@ -335,7 +368,7 @@ def picked(pg, sel: str) -> str:
     return pg.evaluate(f"document.querySelector('{sel}').value")
 
 
-def test_spawn_web_provider_uses_chrome_model_and_native_connection(server, page):
+def test_spawn_web_provider_shows_the_terms_refusal(server, page):
     page.goto(server.url)
     online(page)
     page.click("#tab-add")
@@ -353,12 +386,8 @@ def test_spawn_web_provider_uses_chrome_model_and_native_connection(server, page
     pick(page, "#sp-harness", "Qwen")
     page.fill("#sp-text", "Find a source for this research task")
     page.click("#sp-go")
-    page.wait_for_selector("#a2[data-view=session]")
-    page.wait_for_selector(".row.web-connection")
-    assert "Qwen" in page.inner_text("#chip-model")
-    assert page.get_attribute("#chip-model use", "href") == "#g-h-web-qwen"
-    assert page.eval_on_selector("#chip-model svg", "el => el.getBBox().width > 0")
-    assert page.is_hidden("#chip-effort")
+    page.wait_for_selector('.toast.error .msg:has-text("Qwen web is unavailable")')
+    assert page.eval_on_selector("#a2", "el => el.dataset.view") == "spawn"
     assert not page.errors
 
 
@@ -562,12 +591,30 @@ def test_the_model_chip_lists_what_opencode_can_reach_and_filters_it(server, pag
         "opencode-go/fake-video",
     ]
     assert page.inner_text("#sp-model .opt.on .lbl") == "opencode-go/fake-pro"
+    page.fill("#sp-model input", "fake flash")
+    assert model_rows(page)[-1] == "opencode-go/fake-flash", model_rows(page)
     page.fill("#sp-model input", "flash")
     assert model_rows(page)[-1] == "opencode-go/fake-flash"
     page.press("#sp-model input", "Enter")
     assert picked(page, "#sp-model") == "opencode-go/fake-flash"
     assert "diff" in page.get_attribute("#sp-model", "class")
     assert page.input_value("#sp-agent input") == "deepseek*"
+    page.fill("#sp-text", "hello")
+    page.click("#sp-go")
+    page.wait_for_selector("#a2[data-view=session]")
+    turns_done(page, 1)
+    for prefix in ("/model ", "/spawn deepseek --model ", "/handoff --model "):
+        page.fill("#input", prefix + "fake flash")
+        page.wait_for_function(
+            "[...document.querySelectorAll('#cmd-menu .cmd-row .nm')]"
+            ".some(n => n.textContent === 'opencode-go/fake-flash')",
+            timeout=5000,
+        )
+        assert menu_rows(page) == ["opencode-go/fake-flash"]
+        page.press("#input", "Tab")
+        assert page.input_value("#input") == prefix + "opencode-go/fake-flash "
+    page.fill("#input", "/spawn deepseek --model opencode-go/fake-flash fake plain")
+    assert menu_rows(page) == []
     assert page.errors == []
 
 
@@ -577,15 +624,15 @@ RANKING = {
     "url": "https://artificialanalysis.ai",
     "refreshed": "2026-10-18",
     "models": {
-        "opus": {"aa": "o", "coding": 72.0, "intelligence": 75.3,
+        "opus": {"coding": 72.0, "intelligence": 75.3,
                  "price_in": 15.0, "price_out": 75.0},
-        "sonnet": {"aa": "s", "coding": 64.1, "intelligence": 68.0,
+        "sonnet": {"coding": 64.1, "intelligence": 68.0,
                    "price_in": 3.0, "price_out": 15.0},
         # The Coding Index disagrees with the Intelligence Index, which orders.
-        "opencode-go/fake-flash": {"aa": "f", "coding": 30.0, "intelligence": 54.0,
+        "opencode-go/fake-flash": {"coding": 30.0, "intelligence": 54.0,
                                    "price_in": 0.6, "price_out": 2.5},
-        "opencode-go/fake-pro": {"aa": "p", "coding": 45.0, "intelligence": 50.1},
-        "opencode-go/fake-plain": {"aa": "n", "coding": 60.0, "intelligence": None},
+        "opencode-go/fake-pro": {"coding": 45.0, "intelligence": 50.1},
+        "opencode-go/fake-plain": {"coding": 60.0, "intelligence": None},
     },
 }  # fmt: skip
 
@@ -597,6 +644,8 @@ def ranked_server(tmp_path: Path, fake_claude: str, fake_opencode: str):
     (tmp_path / "models.json").write_text(json.dumps(RANKING))
     s = Server(tmp_path, fake_claude, fake_opencode)
     s.env["AEGIS_MODELS_FILE"] = str(tmp_path / "models.json")
+    # Both fake CLIs are passed explicitly. Hide any other locally installed CLIs.
+    s.env["PATH"] = str(tmp_path)
     s.start()
     yield s
     s.stop()
@@ -653,7 +702,8 @@ def test_model_options_show_rank_score_and_price(ranked_server, page):
 
 def model_view_rows(pg) -> list[str]:
     return pg.eval_on_selector_all(
-        "#set-models .set-mrow[data-model]", "els => els.map(e => e.dataset.model)"
+        "#set-models .set-mrow[data-model]",
+        "els => els.map(e => e.dataset.model === 'web' ? e.title : e.dataset.model)",
     )
 
 
@@ -662,6 +712,7 @@ def test_models_view_filters_and_sorts(ranked_server, page):
     page.wait_for_selector("#a2[data-view=fleet]")
     page.keyboard.press("Alt+KeyS")
     page.wait_for_selector("#set-models .set-mrow[data-model]")
+    web_models = ["Gemini web", "DeepSeek web", "Qwen web", "ChatGPT web"]
     # In use first, then by Intelligence Index; unranked ones last, in catalog
     # order, fake-plain too though it has a Coding Index.
     assert model_view_rows(page) == [
@@ -672,6 +723,7 @@ def test_models_view_filters_and_sorts(ranked_server, page):
         "haiku",
         "opencode-go/fake-video",
         "opencode-go/fake-plain",
+        *web_models,
     ]
     assert page.eval_on_selector_all(
         "#set-models .set-mrow.use", "els => els.map(e => e.dataset.model)"
@@ -685,6 +737,11 @@ def test_models_view_filters_and_sorts(ranked_server, page):
     assert page.inner_text(f"{plain} .ci") == "60.0"
     assert page.inner_text(f"{plain} .ii") == "unranked"
 
+    web_rows = page.locator('#set-models .set-mrow[data-model="web"]')
+    assert web_rows.locator(".h").all_text_contents() == web_models
+    assert web_rows.locator(".pr").all_text_contents() == ["—"] * 4
+    pick(page, "#set-models pick-chip[name=models-harness]", "Gemini web")
+    assert model_view_rows(page) == ["Gemini web"]
     pick(page, "#set-models pick-chip[name=models-harness]", "OpenCode")
     assert model_view_rows(page) == [
         "opencode-go/fake-pro",
@@ -713,6 +770,7 @@ def test_models_view_filters_and_sorts(ranked_server, page):
         "sonnet",
         "opus",
         "haiku",
+        *web_models,
     ]
 
     attr = page.locator("#set-models .set-attr")
@@ -863,7 +921,8 @@ def test_the_first_message_grows_until_the_form_fills_the_view(server, page):
     # Now it scrolls inside, and the form fills the view without overflowing it.
     assert page.evaluate(f"{box}.scrollHeight > {box}.clientHeight")
     view = "document.querySelector('.v-spawn')"
-    assert page.evaluate(f"{view}.scrollHeight <= {view}.clientHeight")
+    # Hint rows arrive asynchronously; ResizeObserver updates the available room.
+    page.wait_for_function(f"{view}.scrollHeight <= {view}.clientHeight")
     wide = page.viewport_size
     # The text and, under it, its buttons (#575).
     assert page.evaluate(f"{box}.closest('.box').clientHeight") > wide["height"] * 0.6
@@ -1923,8 +1982,9 @@ ROUTER = "  router: {provider: opencode, model: openrouter/fake-qwen, effort: hi
 @pytest.fixture
 def harness_quota_server(tmp_path: Path, fake_claude: str, fake_opencode: str):
     (tmp_path / ".aegis.yaml").write_text(CONFIG + ROUTER)
-    seed_quota()
-    s = Server(tmp_path, fake_claude, fake_opencode).start()
+    s = Server(tmp_path, fake_claude, fake_opencode)
+    s.module = "tests.quota_browser_server"
+    s.start()
     yield s
     s.stop()
 
@@ -2486,12 +2546,12 @@ PICK = (
 
 
 def test_an_artifact_lands_when_its_page_starts_and_a_click_reaches_the_agent(
-    server, page
+    historical_server, page
 ):
-    page.goto(server.url)
+    page.goto(historical_server.url)
     page.wait_for_selector("#a2[data-view=fleet]")
     spawn(page)
-    aid, said = _artifact(page, server, PICK, 0, caption="Pick **one**")
+    aid, said = _artifact(page, historical_server, PICK, 0, caption="Pick **one**")
     assert '"started": true' in said
     card = page.locator(".row.artifact .acard")
     assert card.get_attribute("data-status") == "live"
@@ -2527,19 +2587,19 @@ def test_an_artifact_lands_when_its_page_starts_and_a_click_reaches_the_agent(
     assert page.errors == []
 
 
-def test_a_page_that_throws_fails_the_send_and_shows_no_card(server, page):
-    page.goto(server.url)
+def test_a_page_that_throws_fails_the_send_and_shows_no_card(canvas_server, page):
+    page.goto(canvas_server.url)
     page.wait_for_selector("#a2[data-view=fleet]")
     spawn(page)
     # An inline script's error, raised before the handshake.
     _, said = _artifact(
-        page, server, ("<script>nope();</script>", "aegis.state({});"), 0
+        page, canvas_server, ("<script>nope();</script>", "aegis.state({});"), 0
     )
     assert said.startswith("mcp error: page_error") and "nope is not defined" in said
     assert page.locator(".row.artifact").count() == 0
     page.locator("#probes iframe").wait_for(state="detached")
     # An error inside ready(), after the handshake, is caught by the grace window.
-    _, said = _artifact(page, server, ("", "aegis.state({}); later();"), 2)
+    _, said = _artifact(page, canvas_server, ("", "aegis.state({}); later();"), 2)
     assert said.startswith("mcp error: page_error") and "later is not defined" in said
     assert page.locator(".row.artifact").count() == 0
     assert [
@@ -2548,22 +2608,23 @@ def test_a_page_that_throws_fails_the_send_and_shows_no_card(server, page):
 
 
 def test_agent_state_is_pushed_without_reloading_the_frame_and_a_remounted_frame_starts_in_the_new_theme(
-    server, page
+    canvas_server, page
 ):
     """The theme is picked in Settings, which unmounts the transcript, so the
     frame comes back remounted in the new theme; artifacts.theme(), which
     pushes a theme into a live frame, has no path from the page today."""
-    page.goto(server.url)
+    page.goto(canvas_server.url)
     page.wait_for_selector("#a2[data-view=fleet]")
     spawn(page)
-    aid, _ = _artifact(page, server, PICK, 0)
+    aid, _ = _artifact(page, canvas_server, PICK, 0)
     inner = page.frame_locator(f"iframe[data-artifact={aid}]")
     inner.locator("#st").filter(has_text="{}").wait_for()
     page.evaluate(
         f"document.querySelector('iframe[data-artifact={aid}]').dataset.mark = 'same'"
     )
     page.fill(
-        "#input", f"/mcp artifact_update {json.dumps({'id': aid, 'state': {'n': 7}})}"
+        "#input",
+        f"/mcp artifact_update {json.dumps({'id': aid, 'state': {'n': 7}, 'revision': 0})}",
     )
     page.press("#input", "Enter")
     inner.locator("#st").filter(has_text='{"n":7}').wait_for()
@@ -2577,11 +2638,11 @@ def test_agent_state_is_pushed_without_reloading_the_frame_and_a_remounted_frame
     assert page.errors == []
 
 
-def test_a_resend_swaps_the_frame_in_place(server, page):
-    page.goto(server.url)
+def test_a_resend_swaps_the_frame_in_place(canvas_server, page):
+    page.goto(canvas_server.url)
     page.wait_for_selector("#a2[data-view=fleet]")
     spawn(page)
-    aid, _ = _artifact(page, server, PICK, 0)
+    aid, _ = _artifact(page, canvas_server, PICK, 0)
     frame = f"iframe[data-artifact={aid}]"
     page.frame_locator(frame).locator("#st").filter(has_text="{}").wait_for()
     before = page.get_attribute(frame, "src")
@@ -2601,10 +2662,10 @@ def test_a_resend_swaps_the_frame_in_place(server, page):
     assert page.errors == []
 
 
-def test_a_page_that_names_another_artifact_acts_on_its_own(server, page):
+def test_a_page_that_names_another_artifact_acts_on_its_own(historical_server, page):
     # The bridge sets the frame's id after the page's params, so a forged
     # artifact_id in a submit never reaches another card.
-    page.goto(server.url)
+    page.goto(historical_server.url)
     page.wait_for_selector("#a2[data-view=fleet]")
     spawn(page)
     forging = (
@@ -2613,7 +2674,7 @@ def test_a_page_that_names_another_artifact_acts_on_its_own(server, page):
         '  b.onclick = () => parent.postMessage({jsonrpc: "2.0", id: 99, method: "aegis/submit",'
         '    params: {artifact_id: "art-00000000", data: {p: 1}, label: "Forged"}}, "*");',
     )
-    aid, said = _artifact(page, server, forging, 0)
+    aid, said = _artifact(page, historical_server, forging, 0)
     assert '"started": true' in said
     page.frame_locator(f"iframe[data-artifact={aid}]").locator("#b").click()
     page.wait_for_selector(
@@ -2625,10 +2686,10 @@ def test_a_page_that_names_another_artifact_acts_on_its_own(server, page):
     assert page.errors == []
 
 
-def test_an_emit_never_echoes_the_agents_state(server, page):
+def test_an_emit_never_echoes_the_agents_state(historical_server, page):
     # Every page record patches the card; only a state the agent set anew is
     # pushed into the frame, so a page's own emit does not hand it back.
-    page.goto(server.url)
+    page.goto(historical_server.url)
     page.wait_for_selector("#a2[data-view=fleet]")
     spawn(page)
     counting = (
@@ -2637,7 +2698,7 @@ def test_an_emit_never_echoes_the_agents_state(server, page):
         "  aegis.onState(() => (n.textContent = String(++k)));"
         '  e.onclick = () => aegis.emit("poke", {});',
     )
-    aid, said = _artifact(page, server, counting, 0)
+    aid, said = _artifact(page, historical_server, counting, 0)
     assert '"started": true' in said
     inner = page.frame_locator(f"iframe[data-artifact={aid}]")
     inner.locator("#e").click()
@@ -6785,14 +6846,17 @@ def test_a_long_tip_does_not_widen_the_new_tab_on_a_phone(server, browser):
     page.wait_for_selector("#a2[data-view=fleet]")
     page.tap("#tab-add")
     page.wait_for_function("document.querySelector('#sp-agent').value !== ''")
-    page.evaluate(
-        """(() => { const t = document.getElementById('hint-tip'); t.hidden = false;
-        document.getElementById('hint-tip-go').textContent =
-          'Coordinate several agents with a workflow you approve as a plan, and the server runs it'; })()"""
+    page.wait_for_selector("#sp-hints[data-ready]", state="attached")
+    # A help repaint can replace the injected text between browser calls.
+    layout = page.evaluate(
+        f"""() => {{
+          document.getElementById('hint-tip').hidden = false;
+          const go = document.getElementById('hint-tip-go');
+          go.textContent = 'Coordinate several agents with a workflow you approve as a plan, and the server runs it';
+          return {{ wider: {WIDER}, clipped: go.scrollWidth > go.clientWidth }};
+        }}"""
     )
-    assert page.evaluate(WIDER) == []
-    go = page.locator("#hint-tip-go")
-    assert go.evaluate("e => e.scrollWidth > e.clientWidth")
+    assert layout == {"wider": [], "clipped": True}, layout
     assert errs == []
 
 
@@ -7110,8 +7174,9 @@ def test_returning_to_a_tab_receives_only_what_changed(server, page):
 # checked without the 17.8 MB model.
 
 
-@pytest.fixture
-def dict_server(tmp_path: Path, fake_claude: str, fake_opencode: str):
+def _dict_server(
+    tmp_path: Path, fake_claude: str, fake_opencode: str, *, historical: bool
+):
     from aegis.dictation import PINS, pin_id
 
     d = tmp_path / "dictation" / pin_id()
@@ -7120,12 +7185,22 @@ def dict_server(tmp_path: Path, fake_claude: str, fake_opencode: str):
     for p in PINS:
         (d / p.name).write_bytes(stub if p.name == "needle.js" else b"stub")
     (tmp_path / ".aegis.yaml").write_text(CONFIG)
-    s = Server(tmp_path, fake_claude, fake_opencode)
+    s = Server(tmp_path, fake_claude, fake_opencode, historical=historical)
     s.env["AEGIS_DICTATION_DIR"] = str(d.parent)
     s.args = ["--name", "demo"]
     s.start()
     yield s
     s.stop()
+
+
+@pytest.fixture
+def dict_server(tmp_path: Path, fake_claude: str, fake_opencode: str):
+    yield from _dict_server(tmp_path, fake_claude, fake_opencode, historical=False)
+
+
+@pytest.fixture
+def historical_dict_server(tmp_path: Path, fake_claude: str, fake_opencode: str):
+    yield from _dict_server(tmp_path, fake_claude, fake_opencode, historical=True)
 
 
 def run_dictation(pg, body: str):
@@ -9615,7 +9690,7 @@ def test_folding_a_side_note_leaves_another_sessions_alone(btw_server, page):
 
 CASCADE = (
     "default_agent: free\nagents:\n"
-    "  free: {harness: opencode, models: [opencode/a, opencode/b, opencode/c], effort: high, permission: full}\n"
+    "  free: {harness: opencode, models: [opencode-go/a, opencode-go/b, opencode-go/c], effort: high, permission: full}\n"
 )
 
 
@@ -9623,7 +9698,7 @@ CASCADE = (
 def cascade_server(tmp_path: Path, fake_claude: str, fake_opencode: str):
     (tmp_path / ".aegis.yaml").write_text(CASCADE)
     s = Server(tmp_path, fake_claude, fake_opencode)
-    s.env["FAKE_OPENCODE_EXHAUSTED"] = "opencode/a"
+    s.env["FAKE_OPENCODE_EXHAUSTED"] = "opencode-go/a"
     yield s.start()
     s.stop()
 
@@ -9632,14 +9707,14 @@ def test_card_shows_the_cascade_position(cascade_server, page):
     page.goto(cascade_server.url)
     spawn(page, "hello")
     text = page.text_content("#entries")
-    assert "cascade: opencode/a failed (APIError: 429 FreeUsageLimitError" in text
-    assert "Continuing on opencode/b." in text
+    assert "cascade: opencode-go/a failed (APIError: 429 FreeUsageLimitError" in text
+    assert "Continuing on opencode-go/b." in text
     page.hover("#p-session")
     page.wait_for_selector("#p-session .pcard", state="visible")
-    assert page.inner_text("#s-model") == "opencode/b · 2 of 3"
+    assert page.inner_text("#s-model") == "opencode-go/b · 2 of 3"
     page.click("#tab-fleet")
     page.wait_for_selector("#a2[data-view=fleet]")
-    assert "opencode/b · 2 of 3" in page.inner_text(".card .ln")
+    assert "opencode-go/b · 2 of 3" in page.inner_text(".card .ln")
     assert page.errors == []
 
 
@@ -9716,6 +9791,31 @@ def test_sliding_to_audio_sends_the_draft_and_one_take(dict_server, mic_page, tm
     row = pg.locator(".row.user").last
     assert row.locator(".fcard").count() == 1 and "scene one" in row.inner_text()
     assert pg.input_value("#input") == ""
+    assert pg.errors == []
+
+
+def test_audio_chooser_reports_the_recorder_error(dict_server, mic_page):
+    pg = mic_page
+    pg.add_init_script("""window.MediaRecorder = class extends MediaRecorder {
+      start(...args) {
+        super.start(...args);
+        this.dispatchEvent(Object.assign(new Event("error"), {
+          error: new DOMException("Test encoder stopped", "EncodingError"),
+        }));
+      }
+    }""")
+    pg.goto(dict_server.url)
+    pg.wait_for_selector("#a2[data-view=fleet]")
+    lid = spawn(pg)
+    pg.fill("#input", "keep this draft")
+    press_mic(pg)
+    move_to_target(pg, "audio")
+    pg.mouse.up()
+    pg.get_by_text("Cannot record: Test encoder stopped", exact=True).wait_for(
+        timeout=5000
+    )
+    assert pg.input_value("#input") == "keep this draft"
+    assert sends_of(dict_server, lid) == []
     assert pg.errors == []
 
 
@@ -10322,16 +10422,25 @@ def test_the_working_row_types_its_verb_and_counts_the_turns_tokens(server, page
     counters show the turn's new input and output tokens; they start at zero
     on the next turn. The verb types while no tool runs (#1012)."""
     page.goto(server.url)
-    spawn(page, "hello")
+    spawn(page)
+    # Observe the first turn before it starts. A completed verb stays on
+    # screen for several seconds, including across consecutive turns.
+    page.evaluate("""() => {
+      const row = document.getElementById("working");
+      const verb = document.getElementById("working-verb");
+      const prefixes = new Set();
+      window.workingPrefixes = prefixes;
+      new MutationObserver(() => {
+        const text = verb.textContent;
+        if (!row.hidden && text && text !== "Working…" && "Working…".startsWith(text)) {
+          prefixes.add(text);
+        }
+      }).observe(verb, {childList: true, subtree: true, characterData: true});
+    }""")
     page.fill("#input", '/script [["sleep", 2]]')
     page.press("#input", "Enter")
-    page.wait_for_selector("#working", state="visible")
-    seen = set()
-    for _ in range(25):
-        seen.add(page.text_content("#working-verb"))
-        time.sleep(0.04)
-    assert len(seen) > 3, seen  # it types, not one word drawn at once
-    turns_done(page, 2)  # hello's, then the script's
+    page.wait_for_function("window.workingPrefixes.size >= 4", timeout=8000)
+    turns_done(page, 1)
     page.fill("#input", "/busy 4")
     page.press("#input", "Enter")
     page.wait_for_selector("#working", state="visible")

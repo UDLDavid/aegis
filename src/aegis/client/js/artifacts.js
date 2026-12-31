@@ -16,6 +16,7 @@
 // or a Files page's as well as an artifact's: it only proposes a menu or a
 // bar, which app.js draws in this document (setup's `point`).
 
+import { canvasOf, setupCanvas } from "./canvas-doc.js";
 import { stageFile } from "./attach.js";
 import { icon } from "./glyphs.js";
 
@@ -57,6 +58,7 @@ export function setup(opts) {
   call = opts.call; // (op, params, key) -> Promise; key names the session
   entryOf = opts.entry;
   keyNow = opts.key;
+  setupCanvas(call, keyNow, waitOnline, opts.confirmVersion);
   point = opts.point ?? point;
 }
 
@@ -212,7 +214,10 @@ window.addEventListener("message", async (ev) => {
   if (!m || m.jsonrpc !== "2.0") return;
   if (m.method === "aegis/point") {
     const f = anyFrameOf(ev.source);
-    if (f) point(f, m.params || {});
+    if (f) {
+      canvasOf(f)?.target(m.params || {});
+      point(f, m.params || {});
+    }
     return;
   }
   const frame = frameOf(ev.source);
@@ -229,11 +234,18 @@ window.addEventListener("message", async (ev) => {
   }
   const id = frame.dataset.artifact;
   const e = entryOf(id);
+  const editor = canvasOf(frame);
+  if (editor && ev.isTrusted && ev.origin === "null") {
+    if (m.method === "canvas/keyboard-ready") return editor.keyboardReady(m.capability);
+    if (m.method === "canvas/keyboard") return editor.keyboardSend(m.capability);
+  }
+  if (editor && m.method === "canvas/target") return editor.inspected(m.params || {});
+  if (editor && m.method === "canvas/positions") return editor.anchorPositions(m.params);
   const key = keyNow(); // captured now: a tab switch while the call waits must not reroute it
   const status = frame.dataset.status || e?.status || "live";
   if (m.method === "ui/initialize") {
     stopFor(frame); // the page reloaded, so the field it was dictating into is gone
-    send(frame, { jsonrpc: "2.0", id: m.id, result: { artifact: id, state: e?.detail?.state ?? {}, theme: themeVars(), status } });
+    send(frame, { jsonrpc: "2.0", id: m.id, result: { artifact: id, state: editor?.state() ?? e?.detail?.state ?? {}, theme: themeVars(), status, canvas: Boolean(editor) } });
     return;
   }
   if (m.method === "aegis/dictate") {
@@ -244,6 +256,15 @@ window.addEventListener("message", async (ev) => {
   if (m.method === "aegis/dictate-edit") {
     const el = shims.get(frame)?.get(m.params?.n);
     if (el) el.value = String(m.params.value ?? "");
+    return;
+  }
+  if (editor && ["aegis/state", "aegis/emit", "aegis/submit", "aegis/upload"].includes(m.method)) {
+    if (m.method === "aegis/state") editor.componentState(m.params?.state);
+
+    if (m.id !== undefined) send(frame, {
+      jsonrpc: "2.0", id: m.id,
+      error: { code: "canvas_host_only", message: "Use Send to Agent in the Canvas toolbar." },
+    });
     return;
   }
   if (m.method === "aegis/upload") return upload(frame, id, key, m);
@@ -334,3 +355,40 @@ function showRefused(frame, refused) {
 
 // entries.js asks, through a DOM event, for a state push on a frame it kept.
 document.addEventListener("aegis:state", (ev) => notify(ev.target, "aegis/state", { state: ev.detail }));
+
+export function markdownStage(stage, id) {
+  const key = keyNow();
+  const invoke = (op, params) => call(op, {...params, artifact_id:id}, key);
+  import("./markdown-card.js")
+    .then(({mountMarkdown}) => mountMarkdown(stage, "aegis.md."+key+"."+id, invoke,
+      file => stageFile((op, params) => call(op, params, key), waitOnline, file, file.name)))
+    .catch(error => { stage.textContent = error.message; });
+}
+
+// Ended documents have no executable bridge or editor. Keep the saved
+// contributions visible even when the HTML component no longer runs.
+export async function savedDocument(stage, id, format) {
+  const view = document.createElement("details");
+  const title = document.createElement("summary");
+  title.textContent = "Saved document";
+  view.open = true;
+  view.style.overflow = "auto";
+  view.append(title);
+  stage.prepend(view);
+  try {
+    const data = await call(format+".read", {artifact_id:id}, keyNow());
+    if (format === "markdown") {
+      for (const key of ["md","css","js"]) {
+        const link = document.createElement("a");
+        link.download = link.textContent = "artifact."+key;
+        link.href = "data:text/plain;charset=utf-8,"+encodeURIComponent(data[key]);
+        view.append(link, " ");
+      }
+    }
+    const pre = document.createElement("pre");
+    pre.style.whiteSpace = "pre-wrap";
+    pre.textContent = (data.md ?? data.blocks.map(b=>b.text).join("\n"))+"\n"+
+      JSON.stringify({state:data.state, comments:data.comments},null,2);
+    view.append(pre);
+  } catch (error) { view.append(error.message); }
+}
