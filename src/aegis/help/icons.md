@@ -31,7 +31,7 @@ The badge on a tab, a Fleet card and the session panel.
 | `g-err` | The session ended its turn on an error | tabs, Fleet cards, session panel, error toasts |
 | `g-rev` | The agent left something for you to read | tabs, Fleet cards, session panel |
 | `g-wait` | The session waits on a monitor, a queue task or another session | tabs, Fleet cards, the cold-cache note |
-| `g-done` | The task is finished | tabs, Fleet cards, session panel |
+| `g-done` | The task is finished; in a chip's list, the current value | tabs, Fleet cards, session panel, the model, effort and permission lists |
 
 ## Session facts
 

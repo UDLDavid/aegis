@@ -25,6 +25,11 @@ selection and confirmation. Existing session gc keeps its separate scope.
 Type / in a session's box to open the menu of every command, aegis's first;
 Tab or Enter picks one. Alt+/ opens the same menu over a draft.
 
+Over a draft the menu has a line of its own to type the command in, with Run
+and Cancel beside it, so a phone can send and close it. Run does what Enter
+does there: it completes the line with the marked row until the line is whole,
+then sends it. Esc, Cancel or a press outside closes the menu.
+
 A line that starts with `@` instead goes to another session or agent: see
 [mentions](handoffs#mention-from-the-composer).
 
