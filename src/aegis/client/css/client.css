@@ -747,12 +747,40 @@
 /* the new tab's menu (#632): in the form's flow, under its box */
 .aegis .spawn .cmd-menu{position:static;margin-top:6px}
 .aegis .cmd-menu input{width:100%;margin-bottom:4px;padding:6px 8px;background:var(--bg);border:1px solid var(--accent);border-radius:4px;color:var(--strong);font:inherit;outline:none}
+/* The filter line and its Run and Cancel stay in view as the rows scroll. */
+.aegis .cmd-menu .cmd-line{display:flex;gap:4px;position:sticky;top:-4px;margin:-4px -4px 0;padding:4px 4px 0;background:var(--surface)}
+.aegis .cmd-menu .cmd-line input{flex:1;min-width:0}
+.aegis .cmd-menu .cmd-line .btn{flex:none;margin-bottom:4px}
+.aegis .cmd-menu .cmd-line [hidden]{display:none}
+.aegis .cmd-menu .cmd-row{scroll-margin-top:44px}
 .aegis .cmd-row{display:grid;grid-template-columns:auto auto 1fr auto;gap:10px;padding:4px 8px;border-radius:4px;cursor:pointer;align-items:baseline}
 .aegis .cmd-row.on{background:var(--accent-soft)}
 .aegis .cmd-row .nm{color:var(--strong)}.aegis .cmd-row .nm b{color:var(--accent)}
 .aegis .cmd-row .hn,.aegis .cmd-row .dc{color:var(--muted);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .aegis .cmd-row .src{color:var(--faint);font-size:11px}
 .aegis .composer.bad .box{border-color:var(--err)}
+/* The chips' popup (chippop.js, #13), above the composer as the command menu
+   is; its left edge and its height are the script's. */
+.aegis .chip-pop{position:absolute;bottom:calc(100% - 6px);z-index:6;display:flex;flex-direction:column;width:max-content;min-width:170px;max-width:min(520px,calc(100vw - 16px));background:var(--surface);border:1px solid var(--rule);border-radius:var(--r-lg);padding:4px;font-family:var(--font-chrome);font-size:12.5px}
+.aegis .chip-pop[hidden]{display:none}
+.aegis .chip-pop.filtered{width:min(520px,calc(100vw - 16px))}
+.aegis .chip-pop input{flex:none;width:100%;margin-bottom:4px;padding:6px 8px;background:var(--bg);border:1px solid var(--accent);border-radius:4px;color:var(--strong);font:inherit;outline:none}
+.aegis .chip-pop input[hidden]{display:none}
+.aegis .chip-pop .note{padding:4px 8px;color:var(--muted)}
+.aegis .chip-pop .note[hidden]{display:none}
+.aegis .chip-pop [role=listbox]{overflow:auto;min-height:0;overscroll-behavior:contain;outline:none}
+.aegis .chip-pop .cmd-row{grid-template-columns:12px fit-content(65%) minmax(0,1fr) auto;gap:8px;align-items:center}
+.aegis .chip-pop .cmd-row:hover{background:var(--raised)}
+.aegis .chip-pop .cmd-row.on{background:var(--accent-soft)}
+.aegis .chip-pop .nm{overflow-wrap:anywhere}
+.aegis .chip-pop .hn{display:none}
+.aegis .chip-pop .mk{color:var(--accent);line-height:0}
+.aegis .chip-pop .mk .ic{width:12px;height:12px}
+@media (pointer:coarse){
+  .aegis .chip-pop{font-size:14px}
+  .aegis .chip-pop .cmd-row{min-height:44px}
+  .aegis .chip-pop input,.aegis .cmd-menu input{font-size:16px;min-height:44px}
+}
 /* attachments: a tray of chips above the message box (js/attach.js) */
 .aegis .composer .atts{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
 .aegis .composer .atts[hidden]{display:none}

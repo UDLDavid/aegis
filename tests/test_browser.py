@@ -3400,14 +3400,15 @@ def test_an_unknown_command_is_flagged_and_claudes_commands_render(server, page)
     assert page.errors == []
 
 
-def test_clicking_the_model_chip_opens_the_menu_on_models(server, page):
+def test_clicking_the_model_chip_opens_a_popup_of_models(server, page):
     page.goto(server.url)
     page.wait_for_selector("#a2[data-view=fleet]")
     spawn(page, "hello")
     page.click("#chip-model")
-    page.wait_for_selector("#cmd-menu:not([hidden])")
-    assert page.input_value("#input") == "/model "
-    assert menu_rows(page)[:3] == ["opus", "sonnet", "haiku"]
+    page.wait_for_selector("#chip-pop:not([hidden]) [role=option]")
+    assert page.input_value("#input") == ""
+    names = page.locator("#chip-pop [role=option] .nm").all_inner_texts()
+    assert names[:3] == ["opus", "sonnet", "haiku"]
     assert page.errors == []
 
 
@@ -3417,11 +3418,7 @@ def test_a_chip_click_over_a_draft_keeps_the_draft(server, page):
     spawn(page, "hello")
     page.fill("#input", "keep me")
     page.click("#chip-effort")
-    page.wait_for_selector("#cmd-filter")
-    assert page.input_value("#cmd-filter") == "/effort "
-    page.keyboard.type("lo")
-    page.keyboard.press("Enter")
-    page.keyboard.press("Enter")
+    page.click("#chip-pop [role=option]:has(.nm:text-is('low'))")
     page.wait_for_function(
         "() => document.getElementById('chip-effort').textContent === 'low effort'"
     )

@@ -134,6 +134,7 @@ export class ComposerPart {
     return new CommandsPart(this.mount, this.el, {
       fetch: (key) => catalogFor(this.mount, key),
       run: (line) => this.sendLine(line, false),
+      field: this.input,
       getLine: () => this.input.value,
       setLine: (v, caret) => {
         this.input.value = v;

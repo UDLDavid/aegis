@@ -537,6 +537,10 @@ with your args, and the person approves it on its card as any other.
 
 ## Run a saved workflow
 
+The palette action Run a saved workflow (Ctrl+K, or ⌘K) lists them. It writes
+`/workflow ` into an empty box; over a draft it opens the menu with
+[its own line](commands#slash-commands), and the draft stays.
+
 To run a saved workflow, a person types `/workflow <id> <text>` in your
 session, or `/workflow` alone to pick one from the menu. You then get one
 inbox turn, headed `> from workflow:<id> · launch`, that quotes their line,

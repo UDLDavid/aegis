@@ -70,6 +70,25 @@ it starts a session whose first message is your question and, when a page
 is open, the page you were reading. Both open a new tab from the default agent and
 spend quota; Enter in the box still opens the best result.
 
+## Change the model, effort or permission
+
+Click or tap the model, effort or permission chip under the box: a list opens
+above it, and a tap, a click or Enter on a row applies that value. What you
+have written in the box stays as it is. The current value is marked; choosing
+it only closes the list, and so do Esc, a press outside, a second press on the
+chip and a change of view. That Esc does not count towards interrupting.
+
+The model list has a filter on top. Type part of a name, or a full model id
+the list does not show: the id gets a row of its own, and the server refuses
+one it does not know. The effort list holds the levels the session's model
+takes, and says so when it takes none. Choosing `full` asks "Give this session
+full permission?" first; typing `/permission full` does not ask. On a web
+session the model chip does nothing and there is no effort chip.
+
+With a mouse the list takes the keys: the arrows move, Home and End jump,
+Enter applies. On a touch screen the box keeps the keyboard. Either way the box
+gets its focus and caret back if it had them.
+
 ## Permission
 
 Permission says what the agent may do, from least to most. aegis has no
