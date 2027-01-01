@@ -39,6 +39,9 @@ it meanwhile is a cancel like any other, and values that arrive after that, or
 for another session, are dropped. If they cannot be read, it closes with today's
 error message.
 
+The popup sits above the message box, in line with its chip, so the draft and Send
+stay in sight and in reach.
+
 | chip | rows | extra |
 |---|---|---|
 | model | the models `/model` completes, with the same notes | a filter line on top |
