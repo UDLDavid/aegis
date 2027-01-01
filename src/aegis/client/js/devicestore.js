@@ -5,17 +5,20 @@
 // (outbox.js), the state an artifact's page saved that the server has not
 // acknowledged (artifacts.js), and, for Markdown pages, a copy of the
 // KEEP_PAGES opened last and the queue of answers and Sends the server has
-// not taken (markdown-queue.js). Copies and queues are separate stores, so
-// dropping a copy can never touch an answer. One IndexedDB database per
-// origin. Every call resolves, never rejects: a browser without IndexedDB,
+// not taken (markdown-queue.js), and the clips those pages play
+// (markdown-media.js). Copies, clips and queues are separate stores, so
+// dropping a copy or a clip can never touch an answer. One IndexedDB database
+// per origin. Every call resolves, never rejects: a browser without IndexedDB,
 // or with storage blocked, keeps nothing and aegis works online as before.
 
 const DB = "aegis";
-const VERSION = 3;
+const VERSION = 4;
 const KEEP = 20;
 const KEEP_PAGES = 50;
-const STORES = ["fleet", "transcripts", "outbox", "pages", "mdpages", "mdqueue"];
-const INDEXES = [["transcripts", "seq"], ["mdpages", "opened_at"], ["mdqueue", "page"]];
+const STORES = ["fleet", "transcripts", "outbox", "pages", "mdpages", "mdqueue", "mdclips", "mdmedia"];
+const INDEXES = [
+  ["transcripts", "seq"], ["mdpages", "opened_at"], ["mdqueue", "page"], ["mdclips", "page"],
+];
 const pageKey = (key, id) => `${key}\n${id}`;
 let opening = null;
 
@@ -55,16 +58,17 @@ function open() {
   return opening;
 }
 
-// One transaction on `store`; `fn(os)` returns an IDBRequest whose result is
-// the answer, or nothing. Any failure answers null.
-async function run(store, mode, fn) {
+// One transaction on `stores`, a name or a list of them; `fn` gets one object
+// store per name and returns an IDBRequest whose result is the answer, or
+// nothing. Any failure answers null.
+async function run(stores, mode, fn) {
   const db = await open();
   if (!db) return null;
   return new Promise((resolve) => {
     let out = null;
     try {
-      const tx = db.transaction(store, mode);
-      const req = fn(tx.objectStore(store));
+      const tx = db.transaction(stores, mode);
+      const req = fn(...[stores].flat().map((store) => tx.objectStore(store)));
       if (req) req.onsuccess = () => (out = req.result ?? null);
       tx.oncomplete = () => resolve(out);
       tx.onerror = tx.onabort = () => resolve(null);
@@ -105,7 +109,8 @@ export const saveTranscript = (key, { entries, rev }) =>
 // A refused token empties the device, except unsent answers: the queues, and
 // the states historical pages have not sent.
 export async function clearDevice() {
-  for (const name of ["fleet", "transcripts", "outbox", "mdpages"]) await run(name, "readwrite", (os) => os.clear());
+  for (const name of ["fleet", "transcripts", "outbox", "mdpages", "mdclips", "mdmedia"])
+    await run(name, "readwrite", (os) => os.clear());
 }
 
 // The outbox store, for outbox.js: one draft per session key. Every change is
@@ -246,3 +251,88 @@ const oldestFirst = (rows) => (rows || []).sort((a, b) => a.saved_at - b.saved_a
 export const mdQueueFor = async (key, id) =>
   oldestFirst(await run("mdqueue", "readonly", (os) => os.index("page").getAll(pageKey(key, id))));
 export const mdQueueAll = async () => oldestFirst(await run("mdqueue", "readonly", (os) => os.getAll()));
+
+// The clips, for markdown-media.js. `mdmedia` holds one row per page, {key, id,
+// page, title, want, gone, why, used_at}: the fingerprints its newest list
+// names, those deleted from this device and not asked for again, and why ("",
+// "sent", "person", "age" or "space"). `mdclips` holds the clips themselves,
+// {key, id, page, sha256, name, size, blob}, one per page and fingerprint. A
+// clip is written only once it is whole and only while its row wants it, in one
+// transaction over both stores, so a download that ends late stores nothing.
+const MEDIA = ["mdmedia", "mdclips"];
+// True once the transaction committed. The count only gives `run` an answer
+// that is never null.
+const committed = async (fn) =>
+  (await run(MEDIA, "readwrite", (media, clips) => {
+    fn(media, clips);
+    return media.count();
+  })) !== null;
+const then = (req, fn) => req.addEventListener("success", () => fn(req.result));
+// Delete the page's clips except those `keep` names, without reading them.
+const dropClips = (clips, page, keep = new Set()) =>
+  then(clips.index("page").getAllKeys(page), (keys) => {
+    for (const k of keys) if (!keep.has(k)) clips.delete(k);
+  });
+
+// The page as it is now: its newest list, and used just now. Answers its row.
+export async function mdMediaOpen(key, id, { title, want }) {
+  const page = pageKey(key, id);
+  let row = null;
+  const done = await committed((media, clips) =>
+    then(media.get(page), (was) => {
+      const gone = (was?.gone ?? []).filter((sha256) => want.includes(sha256));
+      row = { key, id, page, title, want, gone, why: gone.length ? was.why : "", used_at: Date.now() };
+      media.put(row, page);
+      dropClips(clips, page, new Set(want.map((sha256) => pageKey(page, sha256))));
+    }));
+  return done ? row : null;
+}
+
+// "kept"; "unwanted" when the page no longer asks for it; "refused" when the
+// device will not store it.
+export async function mdClipPut(key, id, { sha256, name, size, blob }) {
+  const page = pageKey(key, id);
+  let answer = "unwanted";
+  const done = await committed((media, clips) =>
+    then(media.get(page), (row) => {
+      if (!row?.want.includes(sha256) || row.gone.includes(sha256)) return;
+      clips.put({ key, id, page, sha256, name, size, blob }, pageKey(page, sha256));
+      answer = "kept";
+    }));
+  return done ? answer : "refused";
+}
+
+export const mdClipsFor = async (key, id) =>
+  (await run("mdclips", "readonly", (os) => os.index("page").getAll(pageKey(key, id)))) || [];
+
+// Every page's row with the bytes its stored clips take, longest unused first.
+export async function mdMediaAll() {
+  let rows, clips;
+  await run(MEDIA, "readonly", (media, stored) => {
+    then(media.getAll(), (all) => (rows = all));
+    then(stored.getAll(), (all) => (clips = all));
+  });
+  const bytes = new Map();
+  for (const clip of clips || []) bytes.set(clip.page, (bytes.get(clip.page) ?? 0) + clip.size);
+  return (rows || [])
+    .map((row) => ({ ...row, bytes: bytes.get(row.page) ?? 0 }))
+    .sort((a, b) => a.used_at - b.used_at);
+}
+
+// Delete the page's clips and remember why, so they are not downloaded again by
+// themselves; `why` null forgets the page altogether.
+export function mdMediaDrop(key, id, why) {
+  const page = pageKey(key, id);
+  return committed((media, clips) => {
+    dropClips(clips, page);
+    if (why === null) media.delete(page);
+    else then(media.get(page), (row) => row && media.put({ ...row, gone: [...row.want], why }, page));
+  });
+}
+
+// The person asks for the deleted clips again.
+export const mdMediaAgain = (key, id) => {
+  const page = pageKey(key, id);
+  return committed((media) =>
+    then(media.get(page), (row) => row && media.put({ ...row, gone: [], why: "" }, page)));
+};

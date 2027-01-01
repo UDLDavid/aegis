@@ -245,7 +245,7 @@ async def test_a_failed_delete_does_not_stop_an_archive(world, monkeypatch):
   - `mdMediaDrop(key, id, why) -> Promise`: deletes the page's clips and, in the same transaction, sets `gone = want` and `why`; `why` null deletes the row too
   - `mdMediaAgain(key, id) -> Promise`: empties `gone` and `why`
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 def test_a_version_3_database_gains_the_clip_stores(server, page):
@@ -263,13 +263,13 @@ def test_a_full_device_answers_refused(server, page):
     # mdQueuePut still answers true.
 ```
 
-- [ ] **Step 2: Run them and see them fail.** Run: `uv run pytest -q tests/test_artifact_media_browser.py`
+- [x] **Step 2: Run them and see them fail.** Run: `uv run pytest -q tests/test_artifact_media_browser.py`
 
-- [ ] **Step 3: Implement.** `VERSION = 4`. `run()` accepts a list of stores. `clearDevice` also clears `mdclips` and `mdmedia`. Update the module's head comment.
+- [x] **Step 3: Implement.** `VERSION = 4`. `run()` accepts a list of stores. `clearDevice` also clears `mdclips` and `mdmedia`. Update the module's head comment.
 
-- [ ] **Step 4: Run them and see them pass**, with `tests/test_artifact_offline_open_browser.py -k "database or refused_token or blocking_tab or fifty"`.
+- [x] **Step 4: Run them and see them pass**, with `tests/test_artifact_offline_open_browser.py -k "database or refused_token or blocking_tab or fifty"`.
 
-- [ ] **Step 5: Commit** `feat(client): keep a page's clips on the device (#1312)`
+- [x] **Step 5: Commit** `feat(client): keep a page's clips on the device (#1312)`
 
 ---
 
