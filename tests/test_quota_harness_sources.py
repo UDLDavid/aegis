@@ -69,7 +69,11 @@ def test_the_adapters_expose_no_direct_provider_route():
 def test_quota_sources_name_no_provider_endpoint_or_secret_field():
     quota = Path(__file__).resolve().parents[1] / "src" / "aegis" / "quota"
     text = "\n".join(
-        path.read_text() for path in quota.glob("*.py") if path.name != "opencode.py"
+        path.read_text()
+        for path in quota.glob("*.py")
+        # Both read a vendor's documented usage API with the person's own key;
+        # commandcode.py is this fork's (FORK.md, serie D).
+        if path.name not in ("opencode.py", "commandcode.py")
     )
     for host in PROVIDER_HOSTS:
         assert host not in text

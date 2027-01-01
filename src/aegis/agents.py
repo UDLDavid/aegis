@@ -76,9 +76,10 @@ CONNECTION_POOLS = tuple(p.name for p in PROVIDERS) + (NONE,)
 # env names that would carry a credential into a file in git, or point the
 # process back at the person's own config directory and its sign-in.
 ENV_REFUSED = (
-    "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY",
     "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR", "HOME",
 )  # fmt: skip
+# Claude Code's OAuth token is refused by its suffix.
 ENV_REFUSED_SUFFIXES = ("_TOKEN", "_KEY", "_SECRET")
 _VAR = re.compile(r"\$\{")
 

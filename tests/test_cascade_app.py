@@ -123,9 +123,10 @@ def go_spec(world) -> SpawnSpec:
 
 async def test_a_go_limit_on_claude_code_cools_go_and_not_claude(world):
     app, spec = world.app, go_spec(world)
-    model, end = app.cascade_next(
+    step = app.cascade_next(
         SimpleNamespace(spec=spec), "Claude AI usage limit reached|9999999999"
     )
+    model, end = step.model, step.until
     now = time.time()
     assert model is None and end == 9999999999.0
     assert app.cooling.until("claude-code", "kimi-k3", now, "opencode-go") == end
@@ -141,7 +142,9 @@ async def test_a_go_limit_on_claude_code_cools_go_and_not_claude(world):
 
 async def test_a_model_fall_moves_a_pooled_cascade_to_its_next_model(world):
     app, spec = world.app, go_spec(world)
-    model, _ = app.cascade_next(SimpleNamespace(spec=spec), "API Error: 529 Overloaded")
+    model = app.cascade_next(
+        SimpleNamespace(spec=spec), "API Error: 529 Overloaded"
+    ).model
     assert model == "kimi-k3"
     started, g = app.start_spec(spec, guarded=False)
     assert g.may_start and started.model == "kimi-k3"

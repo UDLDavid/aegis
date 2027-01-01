@@ -205,7 +205,7 @@ class Quota:
             p.name: QuotaService(
                 fetch=p.fetch,
                 # A provider whose credential lives in the config (a connection
-                # agent's api_key_file) is given its reader by the app, which
+                # agent's key file) is given its reader by the app, which
                 # holds the config; the module's own reader stays the default.
                 token_reader=readers.get(p.name, p.read_token),
                 clock=clock,

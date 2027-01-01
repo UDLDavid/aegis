@@ -1,7 +1,7 @@
 """A Claude Code child's environment, with or without a connection.
 
-Without one, the child inherits the server's environment and the Claude
-sign-in token (``login.with_token``), as every session always has. With one
+Without one, the child inherits the server's environment unchanged, sign-in
+included. With one
 (``session.Connection``, from an agent's ``base_url``), it runs against that
 endpoint instead: the Claude credentials it would inherit are removed, the
 endpoint and its key are added, then the agent's ``env``. Whatever aegis sets
@@ -13,8 +13,8 @@ every request (the Go gateway answers 400 MissingSessionID without it); aegis
 neither sets that header nor exposes it.
 
 The key is read here, at each process start, like the Claude token: the
-agent's ``api_key_file`` when it names one, checked as ``login`` checks its
-own token file, else the pool's own key (``QuotaProvider.inference_key``).
+agent's ``api_key_file`` when it names one, checked as a secret file
+(``probe.file_problem``), else the pool's own key (``QuotaProvider.inference_key``).
 Spec: docs/superpowers/specs/2026-11-21-claude-code-on-another-account-design.html.
 """
 
@@ -25,18 +25,19 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import login
+from . import probe
 
 if TYPE_CHECKING:
     from ..session import Connection
 
 # What a child would inherit that points it at Anthropic or signs it in there.
+# Claude Code's OAuth variables are matched by prefix (OAUTH_PREFIX).
 INHERITED = (
-    login.VAR,
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
 )
+OAUTH_PREFIX = "CLAUDE_CODE_OAUTH"
 
 
 class KeyProblem(Exception):
@@ -58,7 +59,7 @@ def read_key(api_key_file: str | None, pool: str | None) -> str:
         path = Path(api_key_file).expanduser()
         if not path.is_file():
             raise KeyProblem(f"{path} does not exist")
-        if why := login.file_problem(path):
+        if why := probe.file_problem(path):
             raise KeyProblem(why)
         try:
             key = path.read_text().strip()
@@ -90,7 +91,7 @@ def base_env(
     env = {
         k: v
         for k, v in (os.environ if base is None else base).items()
-        if k not in INHERITED
+        if k not in INHERITED and not k.startswith(OAUTH_PREFIX)
     }
     env["ANTHROPIC_BASE_URL"] = connection.base_url
     env["ANTHROPIC_AUTH_TOKEN"] = key

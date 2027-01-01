@@ -34,14 +34,15 @@ def go_usage(_):
     raise QuotaError("rate_limited", account=account_hash("browser-test"))
 
 
-def quota_for_browser(publish):
+def quota_for_browser(publish, **kw):
     providers = tuple(
         replace(
             p, fetch=fetch, read_token=lambda: "fixture", account=lambda: "browser-test"
         )
         for p, fetch in ((CLAUDE, claude_usage), (OPENCODE_GO, go_usage))
     )
-    quota = Quota(publish, providers=providers)
+    kw.pop("providers", None)
+    quota = Quota(publish, providers=providers, **kw)
     quota.services["opencode-go"].observe(
         QuotaSnapshot(
             (window("rolling", 64, 3480),),

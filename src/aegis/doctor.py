@@ -30,7 +30,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import launch
-from .claude import connection, login
+from .claude import connection, probe as claude_probe
 from .agents import EFFORTS, HARNESSES, Agent, connection_of
 from .cgroups import parse_size, total_ram
 from .claude.control import Catalog, Model
@@ -818,11 +818,11 @@ async def probe(
     roots: Roots,
     bins: dict[str, str],
     name: str,
-    timeout: float = login.PROBE_TIMEOUT_S,
+    timeout: float = claude_probe.PROBE_TIMEOUT_S,
 ) -> Finding:
     """Ask Claude Code itself whether agent ``name``'s connection answers: one
     call on its first model, with the environment a session of it starts
-    with, in a scratch config directory (``login.ask``). It spends one call on
+    with, in a scratch config directory (``claude_probe.ask``). It spends one call on
     the agent's account; nothing else runs it."""
     row = f"agents.{name}"
     path = roots.config_root / CONFIG_FILE
@@ -845,7 +845,7 @@ async def probe(
         env = connection.base_env(conn, a.pool)
     except connection.KeyProblem as e:
         return Finding("error", f"{row}.api_key_file", str(e), row)
-    res = await login.ask(bins["claude-code"], a.model, env, timeout)
+    res = await claude_probe.ask(bins["claude-code"], a.model, env, timeout)
     host = urlsplit(a.base_url).hostname or a.base_url
     if isinstance(res, str):
         return Finding("error", row, res, row)
