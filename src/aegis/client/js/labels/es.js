@@ -195,6 +195,8 @@ export default {
   "chippop.model": "Modelos",
   "chippop.effort": "Niveles de esfuerzo",
   "chippop.permission": "Permisos",
+  "commands.run": "Ejecutar",
+  "commands.cancel": "Cancelar",
   "commands.mention.agent": "agente",
   "commands.mention.session": "sesión",
   "commands.mention.busy": "sesión · ocupada",

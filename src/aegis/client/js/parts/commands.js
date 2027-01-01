@@ -19,7 +19,9 @@ import { forKey } from "../mount.js";
 import { toast } from "../toast.js";
 
 export const MENU_HTML =
-  '<div class="cmd-menu" id="cmd-menu" hidden><input id="cmd-filter" hidden spellcheck="false" placeholder="/command"><div id="cmd-rows"></div></div>';
+  '<div class="cmd-menu" id="cmd-menu" hidden><div class="cmd-line"><input id="cmd-filter" hidden spellcheck="false" placeholder="/command" enterkeyhint="send">' +
+  '<button class="btn primary" id="cmd-run" type="button" data-t="commands.run" hidden></button>' +
+  '<button class="btn" id="cmd-cancel" type="button" data-t="commands.cancel" hidden></button></div><div id="cmd-rows"></div></div>';
 
 // The catalog a chat's composer offers: this session's commands, the tutorial
 // pages /tutorial completes and the agents /spawn completes on the session's
@@ -53,7 +55,8 @@ export class CommandsPart {
   // host: the composer element that holds [data-slot=menu].
   // fetch(key): Promise<catalog> for a session; run(line): send a line the
   // overlay typed; getLine/setLine: the composer's box; meta(): its session;
-  // opened(): the menu shows (the chips' popup closes).
+  // opened(): the menu shows (the chips' popup closes); field: the box itself,
+  // which the filter line gives the focus back.
   constructor(mount, host, opts = {}) {
     this.mount = mount;
     this.t = mount.t || labelsFor("en");
@@ -79,6 +82,9 @@ export class CommandsPart {
       getCaret: opts.getCaret,
       sessions: opts.sessions,
       opened: opts.opened,
+      field: opts.field,
+      runButton: byId(this.el, "cmd-run"),
+      cancelButton: byId(this.el, "cmd-cancel"),
     });
   }
 

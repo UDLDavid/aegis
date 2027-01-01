@@ -2,6 +2,8 @@
 command menu's filter line by touch, against a real aegis serve: at 1280 px with
 a mouse and at 390 px with touch."""
 
+import json
+
 import pytest
 
 from .test_browser import (  # noqa: F401
@@ -14,6 +16,7 @@ from .test_browser import (  # noqa: F401
     spawn,
     turns_done,
 )
+from .test_workflow_store import NAP
 
 pytestmark = [pytest.mark.browser, pytest.mark.slow]
 
@@ -563,3 +566,131 @@ def test_opening_on_touch_keeps_the_box_and_its_keys(server, handheld):
     assert handheld.focused() == "input"
     pg.keyboard.type("e")
     assert handheld.box() == "abcde"
+
+
+# -- the command menu's filter line: Alt+/ and the palette's workflow action --
+
+LINE = "#cmd-filter:not([hidden])"
+
+
+def overlay(pg, typed: str = "") -> None:
+    pg.keyboard.press("Alt+/")
+    pg.wait_for_selector(LINE)
+    pg.wait_for_selector("#cmd-menu .cmd-row")
+    if typed:
+        pg.keyboard.type(typed)
+
+
+def run_a_workflow(pg) -> None:
+    pg.keyboard.press("Control+k")
+    pg.wait_for_selector("#palette", state="visible")
+    pg.keyboard.type("run a saved workflow")
+    pg.keyboard.press("Enter")
+    pg.wait_for_selector("#cmd-menu:not([hidden]) .cmd-row >> text=Nap")
+
+
+def test_run_a_saved_workflow_keeps_the_draft(server, client):
+    pg = client.pg
+    pg.goto(server.url)
+    pg.wait_for_selector("#a2[data-view=fleet]")
+    key = spawn(pg, "/mcp workflow_save " + json.dumps({"definition": NAP}))
+    # With nothing to keep, the box itself, as before.
+    run_a_workflow(pg)
+    assert client.box() == "/workflow "
+    assert pg.is_hidden("#cmd-filter")
+    pg.keyboard.press("Escape")
+    pg.fill("#input", "keep me")
+    run_a_workflow(pg)
+    assert pg.input_value("#cmd-filter") == "/workflow "
+    assert client.box() == client.draft(key) == "keep me"
+    # A row, then Run, runs that workflow.
+    client.press("#cmd-menu .cmd-row >> text=Nap")
+    assert pg.input_value("#cmd-filter") == "/workflow nap "
+    client.press("#cmd-run")
+    pg.wait_for_selector("#cmd-menu", state="hidden")
+    assert client.commands()[-1] == "/workflow nap"
+    assert client.box() == client.draft(key) == "keep me"
+
+
+def test_run_completes_then_sends_by_touch(server, handheld):
+    pg = handheld.pg
+    handheld.session(server.url)
+    pg.fill("#input", "keep me")
+    overlay(pg, "effort lo")
+    pg.tap("#cmd-run")
+    assert pg.input_value("#cmd-filter") == "/effort low "
+    assert handheld.commands() == []
+    pg.tap("#cmd-run")
+    pg.wait_for_selector("#cmd-menu", state="hidden")
+    handheld.chip("effort", "low effort")
+    assert handheld.commands() == ["/effort low"]
+    assert handheld.box() == "keep me"
+    assert pg.get_attribute("#cmd-filter", "enterkeyhint") == "send"
+    overlay(pg, "effort ")
+    size = (
+        "parseFloat(getComputedStyle(document.getElementById('cmd-filter')).fontSize)"
+    )
+    assert pg.evaluate(size) >= 16
+    for button in ("#cmd-run", "#cmd-cancel"):
+        assert pg.locator(button).bounding_box()["height"] >= 44
+
+
+def test_cancel_and_a_press_outside_close_the_filter_line(server, handheld):
+    pg = handheld.pg
+    handheld.session(server.url)
+    pg.fill("#input", "keep me")
+    overlay(pg, "effort low")
+    pg.tap("#cmd-cancel")
+    pg.wait_for_selector("#cmd-menu", state="hidden")
+    assert handheld.focused() == "input"
+    overlay(pg, "effort low")
+    handheld.outside()
+    pg.wait_for_selector("#cmd-menu", state="hidden")
+    assert handheld.focused() != "input"
+    # A chip is outside it: its popup takes its place.
+    overlay(pg)
+    handheld.open("effort")
+    assert pg.is_hidden("#cmd-menu")
+    assert handheld.commands() == []
+    assert handheld.box() == "keep me"
+
+
+def test_the_filter_line_gives_the_focus_back(server, client):
+    pg = client.pg
+    first = client.session(server.url)
+    pg.fill("#input", "hello world")
+    client.caret(5)
+
+    def held_enter():
+        # On touch Enter in the box adds a line: a held key is a mouse user's.
+        if client.touch:
+            return pg.keyboard.press("Enter")
+        pg.keyboard.down("Enter")
+        pg.keyboard.down("Enter")  # a repeat, in the box by now: sends nothing
+        pg.keyboard.up("Enter")
+
+    ways = [
+        ("effort lo", lambda: pg.keyboard.press("Escape"), "1"),
+        ("effort lo", lambda: client.press("#cmd-cancel"), "2"),
+        ("effort low ", held_enter, "3"),
+        ("effort max ", lambda: client.press("#cmd-run"), "4"),
+    ]
+    for typed, close, marker in ways:
+        overlay(pg, typed)
+        close()
+        pg.wait_for_selector("#cmd-menu", state="hidden")
+        assert client.focused() == "input", marker
+        pg.keyboard.type(marker)
+    assert client.box() == "hello1234 world"
+    assert client.commands() == ["/effort low", "/effort max"]
+    # Not to a box that did not have it, nor after a change of view.
+    pg.evaluate("document.getElementById('input').blur()")
+    overlay(pg)
+    pg.keyboard.press("Escape")
+    assert client.focused() != "input"
+    spawn(pg, "hello")
+    pg.fill("#input", "a draft")
+    overlay(pg)
+    client.see(first)
+    pg.wait_for_selector("#cmd-menu", state="hidden")
+    assert client.focused() != "input"

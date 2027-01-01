@@ -259,9 +259,15 @@ export class CommandMenu {
   // getCaret/sessions: where the caret is in the line, and the sessions an @
   // completes (completeMention); without them the menu completes / alone.
   // opened(): the menu shows; whatever else is open over the composer closes.
-  constructor({ box, rows, filter, load, run, getLine, setLine, meta, t, getCaret, sessions, opened }) {
-    Object.assign(this, { box, rows, filter, load, run, getLine, setLine, meta, t, getCaret, sessions, opened });
+  // field: the message box, given the focus back when the filter line took it
+  // from there. runButton/cancelButton: that line's Run and Cancel, for a
+  // phone; the new tab's menu has neither.
+  constructor({ box, rows, filter, load, run, getLine, setLine, meta, t, getCaret, sessions, opened, field, runButton, cancelButton }) {
+    Object.assign(this, { box, rows, filter, load, run, getLine, setLine, meta, t, getCaret, sessions, opened, field, runButton, cancelButton });
     this.closes = 0; // so a catalog that arrives after a close opens nothing
+    this.back = null; // the box's selection, while the filter line has its focus
+    // A press outside the filter line closes it and keeps the focus there.
+    this.outside = (ev) => !ev.composedPath().includes(this.box) && this.close();
     this.items = [];
     this.at = 0;
     this.catalog = null;
@@ -278,11 +284,13 @@ export class CommandMenu {
       if (this.onKey(ev)) return;
       if (ev.key === "Enter") {
         ev.preventDefault();
-        const line = filter.value.trim();
-        this.close();
-        if (line) this.run(line);
+        this.finish();
       }
     });
+    for (const b of [runButton, cancelButton]) b?.addEventListener("mousedown", (ev) => ev.preventDefault());
+    // Run does what Enter does here: complete the line, and once whole send it.
+    runButton?.addEventListener("click", () => this.enter() || this.finish());
+    cancelButton?.addEventListener("click", () => this.dismiss());
   }
 
   get isOpen() {
@@ -317,13 +325,16 @@ export class CommandMenu {
 
   openInline() {
     this.overlay = false;
-    this.filter.hidden = true;
+    this.showLine(false);
     return this.show();
   }
 
   async openOverlay(prefix = "/") {
+    const f = this.field;
+    if (!this.overlay) this.back = f && f.getRootNode().activeElement === f ? [f.selectionStart, f.selectionEnd, f.selectionDirection] : null;
     this.overlay = true;
-    this.filter.hidden = false;
+    this.showLine(true);
+    document.addEventListener("pointerdown", this.outside, true);
     this.filter.value = prefix;
     if (await this.show()) this.filter.focus();
   }
@@ -332,7 +343,32 @@ export class CommandMenu {
     this.closes++;
     this.box.hidden = true;
     this.overlay = false;
-    this.filter.hidden = true;
+    this.back = null;
+    this.showLine(false);
+    document.removeEventListener("pointerdown", this.outside, true);
+  }
+
+  // The filter line and its buttons, shown by openOverlay alone.
+  showLine(shown) {
+    for (const n of [this.filter, this.runButton, this.cancelButton]) if (n) n.hidden = !shown;
+  }
+
+  // close() for Esc, Enter, Run and Cancel: the box gets its focus and caret
+  // back, if the filter line took them from it. close() alone never does.
+  dismiss() {
+    const back = this.back;
+    this.close();
+    if (!back || this.field.getRootNode().activeElement === this.field) return;
+    this.field.focus({ preventScroll: true });
+    this.field.setSelectionRange(...back);
+  }
+
+  // The filter line's send. The focus goes back first: /help and /workflow
+  // open the line again, and find the box focused.
+  finish() {
+    const line = this.filter.value.trim();
+    this.dismiss();
+    if (line) this.run(line);
   }
 
   refresh() {
@@ -374,13 +410,31 @@ export class CommandMenu {
     this.refresh();
   }
 
+  // Enter's part short of sending, which Run shares: accept the marked row
+  // while that would change the line, and open the arguments of an aegis
+  // command that cannot go without one. One whose argument is optional
+  // (`[page]`) sends as it is. Whether it changed the line.
+  enter() {
+    const line = this.line();
+    const it = this.items[this.at];
+    if (it && it.insert.trimEnd() !== line.trimEnd()) {
+      this.accept();
+      return true;
+    }
+    const name = line.slice(1).split(/\s/)[0];
+    const cmd = this.catalog?.commands.find((c) => c.name === name);
+    if (cmd?.args && cmd.hint.startsWith("<") && !line.trim().includes(" ")) {
+      this.setText(`/${name} `);
+      this.refresh();
+      return true;
+    }
+    return false;
+  }
+
   // Tab accepts; Enter accepts while that would change the line, and is left
-  // to the caller (send) once the line is a whole command. An aegis command
-  // whose required argument is missing never sends: Enter opens its
-  // arguments. One whose argument is optional (`[page]`) sends as it is.
+  // to the caller (send) once the line is a whole command.
   onKey(ev) {
     if (!this.isOpen || this.box.classList.contains("empty")) return false;
-    const line = this.line();
     const it = this.items[this.at];
     if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
       ev.preventDefault();
@@ -390,7 +444,7 @@ export class CommandMenu {
     if (ev.key === "Escape") {
       ev.preventDefault();
       ev.stopPropagation();
-      this.close();
+      this.dismiss();
       return true;
     }
     if (ev.key === "Tab" && it) {
@@ -398,20 +452,9 @@ export class CommandMenu {
       this.accept();
       return true;
     }
-    if (ev.key === "Enter" && !ev.shiftKey && it && it.insert.trimEnd() !== line.trimEnd()) {
+    if (ev.key === "Enter" && !ev.shiftKey && this.enter()) {
       ev.preventDefault();
-      this.accept();
       return true;
-    }
-    if (ev.key === "Enter" && !ev.shiftKey) {
-      const name = line.slice(1).split(/\s/)[0];
-      const cmd = this.catalog?.commands.find((c) => c.name === name);
-      if (cmd?.args && cmd.hint.startsWith("<") && !line.trim().includes(" ")) {
-        ev.preventDefault();
-        this.setText(`/${name} `);
-        this.refresh();
-        return true;
-      }
     }
     return false;
   }

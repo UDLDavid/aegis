@@ -2330,6 +2330,9 @@ const offKeys = installKeys(
     },
     workflow() {
       if (route().view !== "session") return;
+      // Over a draft, the menu's own filter line, so the draft stays (#13).
+      if (input.value) return void menu.openOverlay("/workflow ");
+      menu.close();
       menu.setLine("/workflow ");
       input.focus();
       menu.openInline();
@@ -3038,6 +3041,7 @@ async function spawnAgents(server) {
 const menu = new CommandsPart(app, $("composer"), {
   fetch: loadCommands,
   run: (line) => sendLine(line, false),
+  field: input,
   getLine: () => input.value,
   setLine: (v, caret) => {
     input.value = v;
