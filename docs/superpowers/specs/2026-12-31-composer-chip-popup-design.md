@@ -1,6 +1,6 @@
 # A popup for the composer's model, effort and permission chips (#13)
 
-Status: approved, not implemented.
+Status: implemented.
 
 ## Intent
 
