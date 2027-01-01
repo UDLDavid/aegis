@@ -736,13 +736,42 @@ def test_an_edited_copy_asks(server, browser):  # noqa: F811
     context.close()
 
 
+class Reads:
+    """Hold every markdown.read from hold() to resume(): the card's own, and
+    the one the flush on connect may send once the card is open."""
+
+    def __init__(self, pg):
+        self.held = None
+        pg.route_web_socket("**/ws", self.route)
+
+    def route(self, ws):
+        upstream = ws.connect_to_server()
+
+        def request(raw):
+            if self.held is not None and json.loads(raw).get("op") == "markdown.read":
+                return self.held.append((upstream, raw))
+            upstream.send(raw)
+
+        ws.on_message(request)
+        upstream.on_message(ws.send)
+
+    def hold(self):
+        self.held = []
+
+    def resume(self):
+        held, self.held = self.held, None
+        assert held
+        for upstream, raw in held:
+            upstream.send(raw)
+
+
 def test_a_stalled_read_opens_the_copy(server, page):  # noqa: F811
-    wire = Hold(page)
+    wire = Reads(page)
     create(page, server, FORM, STYLE, PROGRAM)
     form(page).fill("4")
     unqueued(page)
     page.wait_for_timeout(2500)  # the transcript's save
-    wire.op = "markdown.read"
+    wire.hold()
     page.reload()
     shown(page, 8000)
     expect(form(page)).to_have_value("4")
@@ -1532,7 +1561,9 @@ def test_a_device_that_cannot_store_still_offers_them(server, browser):  # noqa:
     net.cut()
     form(pg).fill("4")
     click(pg, "Send to Agent")
-    expect(pg.locator(STATUS)).to_have_text("Send queued · goes out when the connection is back")
+    expect(pg.locator(STATUS)).to_have_text(
+        "Send queued · goes out when the connection is back"
+    )
     tool(other, "close", 3, id=aid)
     net.restore()
     expect(pg.locator(".acard " + PANEL)).to_contain_text('"qty": 4', timeout=BACK)
