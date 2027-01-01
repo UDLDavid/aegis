@@ -762,12 +762,40 @@
 /* the new tab's menu (#632): in the form's flow, under its box */
 .a2 .spawn .cmd-menu{position:static;margin-top:6px}
 .a2 .cmd-menu input{width:100%;margin-bottom:4px;padding:6px 8px;background:var(--bg);border:1px solid var(--accent);border-radius:4px;color:var(--strong);font:inherit;outline:none}
+/* The filter line and its Run and Cancel stay in view as the rows scroll. */
+.a2 .cmd-menu .cmd-line{display:flex;gap:4px;position:sticky;top:-4px;margin:-4px -4px 0;padding:4px 4px 0;background:var(--surface)}
+.a2 .cmd-menu .cmd-line input{flex:1;min-width:0}
+.a2 .cmd-menu .cmd-line .btn{flex:none;margin-bottom:4px}
+.a2 .cmd-menu .cmd-line [hidden]{display:none}
+.a2 .cmd-menu .cmd-row{scroll-margin-top:44px}
 .a2 .cmd-row{display:grid;grid-template-columns:auto auto 1fr auto;gap:10px;padding:4px 8px;border-radius:4px;cursor:pointer;align-items:baseline}
 .a2 .cmd-row.on{background:var(--accent-soft)}
 .a2 .cmd-row .nm{color:var(--strong)}.a2 .cmd-row .nm b{color:var(--accent)}
 .a2 .cmd-row .hn,.a2 .cmd-row .dc{color:var(--muted);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .a2 .cmd-row .src{color:var(--faint);font-size:11px}
 .a2 .composer.bad .box{border-color:var(--err)}
+/* The chips' popup (chippop.js, #13), above the composer as the command menu
+   is; its left edge and its height are the script's. */
+.a2 .chip-pop{position:absolute;bottom:calc(100% - 6px);z-index:6;display:flex;flex-direction:column;width:max-content;min-width:170px;max-width:min(520px,calc(100vw - 16px));background:var(--surface);border:1px solid var(--rule);border-radius:var(--r-lg);padding:4px;font-family:var(--font-chrome);font-size:12.5px}
+.a2 .chip-pop[hidden]{display:none}
+.a2 .chip-pop.filtered{width:min(520px,calc(100vw - 16px))}
+.a2 .chip-pop input{flex:none;width:100%;margin-bottom:4px;padding:6px 8px;background:var(--bg);border:1px solid var(--accent);border-radius:4px;color:var(--strong);font:inherit;outline:none}
+.a2 .chip-pop input[hidden]{display:none}
+.a2 .chip-pop .note{padding:4px 8px;color:var(--muted)}
+.a2 .chip-pop .note[hidden]{display:none}
+.a2 .chip-pop [role=listbox]{overflow:auto;min-height:0;overscroll-behavior:contain;outline:none}
+.a2 .chip-pop .cmd-row{grid-template-columns:12px fit-content(65%) minmax(0,1fr) auto;gap:8px;align-items:center}
+.a2 .chip-pop .cmd-row:hover{background:var(--raised)}
+.a2 .chip-pop .cmd-row.on{background:var(--accent-soft)}
+.a2 .chip-pop .nm{overflow-wrap:anywhere}
+.a2 .chip-pop .hn{display:none}
+.a2 .chip-pop .mk{color:var(--accent);line-height:0}
+.a2 .chip-pop .mk .ic{width:12px;height:12px}
+@media (pointer:coarse){
+  .a2 .chip-pop{font-size:14px}
+  .a2 .chip-pop .cmd-row{min-height:44px}
+  .a2 .chip-pop input,.a2 .cmd-menu input{font-size:16px;min-height:44px}
+}
 /* attachments: a tray of chips above the message box (js/attach.js) */
 .a2 .composer .atts{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
 .a2 .composer .atts[hidden]{display:none}

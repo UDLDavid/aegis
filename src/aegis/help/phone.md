@@ -75,6 +75,13 @@ delivers it once. A slash command or a message with files cannot wait: after
 5 seconds the box unlocks with the text still in it and says the send was not
 confirmed, and sending it again is safe for the same reason.
 
+## Commands and settings by touch
+
+The chips under the box open a list of values to tap, and never touch the
+message you are writing (see [sessions](sessions#change-the-model-effort-or-permission)).
+Opening one does not raise the keyboard, nor dismiss one that is up. The
+command menu that opens over a draft has Run and Cancel buttons.
+
 ## Push notifications
 
 The bell turns push on for this device and chooses what it hears about: a
