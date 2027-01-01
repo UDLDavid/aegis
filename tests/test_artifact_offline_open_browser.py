@@ -926,10 +926,11 @@ def test_a_card_that_opens_during_a_flush_keeps_the_queue(server, browser):  # n
 
 
 class Stall:
-    """Forward `markdown.send`, then swallow all that socket hears, without
-    closing it: a signal that went quiet. Later sockets work."""
+    """Forward `op`, then swallow all that socket hears, without closing it: a
+    signal that went quiet. Later sockets work."""
 
     def __init__(self, pg):
+        self.op = "markdown.send"
         self.armed = False
         self.sockets = 0
         pg.route_web_socket("**/ws", self.route)
@@ -941,7 +942,7 @@ class Stall:
 
         def request(raw):
             nonlocal quiet
-            if self.armed and json.loads(raw).get("op") == "markdown.send":
+            if self.armed and json.loads(raw).get("op") == self.op:
                 self.armed, quiet = False, True
             upstream.send(raw)
 
@@ -1387,7 +1388,8 @@ def test_a_closed_page_offers_its_unsent_answers(server, browser):  # noqa: F811
     context.close()
 
 
-def test_send_as_message_pressed_again_arrives_once(server, browser):  # noqa: F811
+@pytest.mark.parametrize("restart", [False, True])
+def test_send_as_message_pressed_again_arrives_once(server, browser, restart):  # noqa: F811
     context = browser.new_context()
     pg = context.new_page()
     wire = LostReply(pg)
@@ -1409,6 +1411,9 @@ def test_send_as_message_pressed_again_arrives_once(server, browser):  # noqa: F
     expect(panel).to_contain_text("offline")
     (row,) = rows(pg)
     assert row["message_nonce"]
+    if restart:  # the server forgets which sends it heard
+        server.stop()
+        server.start()
     wire.down = False
     expect(pg.locator("#a2:not([data-offline])")).to_be_visible(timeout=BACK)
     panel.get_by_role("button", name="Send as message").click()
@@ -1593,4 +1598,280 @@ def test_new_answers_are_a_new_message(server, browser):  # noqa: F811
     form(pg).fill("5")
     queued(pg, '"qty":5')
     assert [row.get("message_nonce") for row in rows(pg)] == [None]
+    context.close()
+
+
+def wired(context, srv, url, wire):
+    """A new tab on `url` with `wire` on its socket; a page's route wins over
+    the context's. It starts on the Fleet, as a person reaching a view does."""
+    pg = context.new_page()
+    on_it = wire(pg)  # before the first load, so it sees the only socket
+    pg.goto(re.match(r"https?://[^/]+", srv.url).group(0) + "/#fleet")
+    pg.wait_for_selector("#a2[data-view=fleet]")
+    online(pg)  # a #read view reached before the socket is up freezes the tab
+    pg.goto(url)
+    return pg, on_it
+
+
+def archived_with_unsent(browser, server, context):  # noqa: F811
+    """A session archived while a tab, now closed, held a Send it could not
+    deliver. Answers the other device, the id, the archived address and a tab
+    on it, with its LostReply."""
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    url = pg.url.replace("#s=", "#read=")
+    other = elsewhere(browser, context, pg.url)
+    send_cut(net, pg)
+    pg.close()
+    close_session(other)
+    net.restore()
+    tab, wire = wired(context, server, url, LostReply)
+    expect(tab.locator(".acard " + PANEL)).to_contain_text("the session is archived")
+    return other, aid, url, tab, wire
+
+
+def held_after_reopen(pg, wire, op):
+    """Press "Send as message" and stop with `op` for the reopened session in
+    the wire's hand: the first session.send only hears that it is archived."""
+    wire.hold = "session.reopen"
+    pg.locator(PANEL).get_by_role("button", name="Send as message").click()
+    wait_held(pg, wire)
+    setattr(wire, op, "session.send")
+    wire.resume()
+
+
+def wait_held(pg, wire):
+    end = time.monotonic() + 8
+    while not wire.release:
+        assert time.monotonic() < end, "nothing was held"
+        pg.wait_for_timeout(50)
+
+
+def online(pg):
+    expect(pg.locator("#a2:not([data-offline])")).to_be_visible(timeout=BACK)
+
+
+def test_a_message_not_confirmed_is_left_to_the_button(server, browser):  # noqa: F811
+    # The message arrived and its reply did not. The queue must not deliver the
+    # same answers again under the Send's own nonce.
+    context = browser.new_context()
+    other, aid, url, tab, wire = archived_with_unsent(browser, server, context)
+    held_after_reopen(tab, wire, "op")  # delivered, and the reply is lost
+    end = time.monotonic() + 8
+    while not wire.down:
+        assert time.monotonic() < end, "the message never reached the server"
+        tab.wait_for_timeout(50)
+    wire.down = False
+    online(tab)
+    tab.goto(url.replace("#read=", "#s="))
+    expect(message(tab)).to_have_count(1)
+    assert tab.evaluate(FLUSH) == {"sent": [], "asks": []}  # a whole round
+    expect(sent(tab, aid)).to_have_count(0)
+    (row,) = rows(tab)
+    assert row["message_nonce"]
+    # The card says where they stand, and the button is how they leave.
+    panel = tab.locator(".acard " + PANEL)
+    expect(panel).to_contain_text("Not confirmed")
+    panel.get_by_role("button", name="Send as message").click()
+    expect(panel).to_have_count(0)
+    unqueued(tab)
+    expect(message(tab)).to_have_count(1)
+    expect(sent(tab, aid)).to_have_count(0)
+    other.close()
+    context.close()
+
+
+def test_send_as_message_takes_the_queue_from_the_tab_that_holds_it(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    holder = context.new_page()
+    aid = create(holder, server, FORM, STYLE, PROGRAM)
+    url = holder.url
+    other = elsewhere(browser, context, url)
+    # The read view keeps its card when the session is archived under it.
+    holder.goto(url.replace("#s=", "#read="))
+    expect(form(holder)).to_have_value("2")
+    send_cut(net, holder)
+    close_session(other)
+    net.restore()
+    online(holder)
+    tab, wire = wired(context, server, url.replace("#s=", "#read="), LostReply)
+    panel = tab.locator(".acard " + PANEL)
+    expect(panel).to_contain_text('"qty": 4')
+    # Answered after this tab drew its panel: the message is built from the row.
+    form(holder).fill("5")
+    queued(holder, '"qty":5')
+    held_after_reopen(tab, wire, "hold")
+    wait_held(tab, wire)
+    online(holder)
+    holder.evaluate(FLUSH)  # the holder hears of the reopen: a whole round
+    wire.resume()
+    said = tab.locator(".row.user", has_text="Unsent answers")
+    expect(said).to_contain_text('"qty": 5', timeout=BACK)
+    unqueued(tab)
+    expect(said).to_have_count(1)
+    expect(sent(tab, aid)).to_have_count(0)
+    other.close()
+    context.close()
+
+
+# A tab that does not hear the others: one that is frozen, or an older build.
+DEAF = "Object.defineProperty(window, 'BroadcastChannel', { value: undefined });"
+
+
+def test_a_queue_another_tab_will_not_let_go_is_not_sent(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    holder = context.new_page()
+    holder.add_init_script(DEAF)
+    aid = create(holder, server, FORM, STYLE, PROGRAM)
+    url = holder.url
+    other = elsewhere(browser, context, url)
+    send_cut(net, holder)
+    close_session(other)
+    net.restore()
+    online(holder)
+    tab = fleet(context, server)
+    online(tab)
+    tab.goto(url.replace("#s=", "#read="))
+    panel = tab.locator(".acard " + PANEL)
+    panel.get_by_role("button", name="Send as message").click()
+    expect(panel).to_contain_text("Another tab has this page open", timeout=BACK)
+    expect(tab.locator("#reopen")).to_be_visible()  # nothing was reopened or sent
+    (row,) = rows(tab)
+    assert not row.get("message_nonce")
+    expect(sent(tab, aid)).to_have_count(0)
+    other.close()
+    context.close()
+
+
+def test_an_answer_typed_while_the_message_goes_is_kept(server, browser):  # noqa: F811
+    context = browser.new_context()
+    pg = context.new_page()
+    wire = LostReply(pg)
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    other = elsewhere(browser, context, pg.url)
+    # The read view keeps its card when the session is archived under it.
+    pg.goto(pg.url.replace("#s=", "#read="))
+    expect(form(pg)).to_have_value("2")
+    close_session(other)
+    form(pg).fill("4")  # refused: the session is archived
+    panel = pg.locator(".acard " + PANEL)
+    expect(panel).to_contain_text("the session is archived")
+    wire.hold = "session.reopen"
+    panel.get_by_role("button", name="Send as message").click()
+    wait_held(pg, wire)
+    form(pg).fill("5")
+    queued(pg, '"qty":5')
+    wire.resume()
+    expect(message(pg)).to_have_count(1)
+    unqueued(pg)
+    assert last_answer(server, aid) == {"qty": 5}  # it went by itself, not dropped
+    other.close()
+    context.close()
+
+
+@pytest.mark.parametrize("pressed", [False, True])
+def test_a_send_that_arrived_before_the_archive_is_not_offered(
+    server,  # noqa: F811
+    browser,  # noqa: F811
+    pressed,  # noqa: F811
+):
+    context = browser.new_context()
+    pg = context.new_page()
+    wire = LostReply(pg)
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    url = pg.url.replace("#s=", "#read=")
+    other = elsewhere(browser, context, pg.url)
+    form(pg).fill("4")
+    unqueued(pg)
+    wire.op = "markdown.send"
+    click(pg, "Send to Agent")
+    expect(sent(other, aid)).to_have_count(1)
+    queued(pg, "nonce")
+    if pressed:  # a row left to the button, so only the button looks
+        pg.evaluate(
+            """async () => {
+          const s = await %s;
+          const [row] = await s.mdQueueAll();
+          await s.mdQueuePut({ ...row, why: 'archived', message_nonce: 'kept-nonce' });
+        }"""
+            % STORE
+        )
+    pg.close()
+    close_session(other)
+    tab = fleet(context, server)
+    if pressed:
+        online(tab)
+        tab.goto(url)
+        panel = tab.locator(".acard " + PANEL)
+        panel.get_by_role("button", name="Send as message").click()
+        expect(panel).to_have_count(0)
+    unqueued(tab)
+    tab.goto(url)
+    expect(sent(tab, aid)).to_have_count(1)
+    expect(tab.locator("#reopen")).to_be_visible()  # nothing reopened it
+    expect(tab.locator(".row.user", has_text="Unsent answers")).to_have_count(0)
+    expect(tab.locator(PANEL)).to_have_count(0)
+    other.close()
+    context.close()
+
+
+@pytest.mark.parametrize("op", ["session.send", "session.reopen"])
+def test_a_stalled_send_as_message_can_be_pressed_again(server, browser, op):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    url = pg.url
+    other = elsewhere(browser, context, url)
+    send_cut(net, pg)
+    if op == "session.send":
+        tool(other, "close", 3, id=aid)
+    else:
+        close_session(other)
+        url = url.replace("#s=", "#read=")
+    pg.close()
+    net.restore()
+    tab, wire = wired(context, server, url, Stall)
+    panel = tab.locator(".acard " + PANEL)
+    wire.op, wire.armed = op, True
+    button = panel.get_by_role("button", name="Send as message")
+    button.click()
+    expect(panel).to_contain_text("offline", timeout=20000)  # the socket was dropped
+    online(tab)
+    button.click()
+    expect(panel).to_have_count(0, timeout=BACK)
+    expect(message(tab)).to_have_count(1)
+    unqueued(tab)
+    other.close()
+    context.close()
+
+
+def test_answers_typed_after_a_send_that_arrived_are_what_stays(server, browser):  # noqa: F811
+    context = browser.new_context()
+    pg = context.new_page()
+    wire = LostReply(pg)
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    other = elsewhere(browser, context, pg.url)
+    form(pg).fill("4")
+    unqueued(pg)
+    wire.op = "markdown.send"
+    click(pg, "Send to Agent")
+    expect(sent(other, aid)).to_have_count(1)
+    end = time.monotonic() + 8
+    while not wire.down:
+        assert time.monotonic() < end, "the reply was not lost"
+        pg.wait_for_timeout(50)
+    form(pg).fill("5")
+    queued(pg, '"qty":5')
+    pg.close()
+    close_session(other)
+    tab = fleet(context, server)
+    expect(tab.locator(".toast", has_text=ASKS)).to_be_visible(timeout=BACK)
+    (row,) = rows(tab)
+    assert row["why"] == "archived"
+    assert row["draft"]["pending"] == [{"value": {"response": {"qty": 5}}}]
+    other.close()
     context.close()

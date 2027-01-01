@@ -88,8 +88,19 @@ went out, they are not thrown away. The card shows them under "Not sent" with
 **Copy**, **Send as message** and **Discard**; Send as message puts them in the
 session as your own message, reopening an archived one. Reopening the session
 yourself sends them as they were. Answers for a session that no longer exists
-open from their toast, with Copy and Discard. Only those buttons, or the server
-accepting them, remove unsent answers from the device.
+open from their toast, with Copy and Discard.
+
+Once you press **Send as message**, reopening the session no longer sends those
+answers by itself: the message may already have arrived. If no answer came back
+the card says "Not confirmed"; press the button again, and it arrives once.
+Answers you type while it goes are not part of it and stay queued. With the page
+open in another tab, that tab hands the answers over first; if it does not, the
+button says so and sends nothing.
+
+Only the server accepting your answers, or you, removes them from the device:
+**Send as message** and **Discard** on that panel, **Use published** on a
+conflict and **Discard send** on a refused Send. The last two delete what they
+name without sending it.
 
 ## Example form
 

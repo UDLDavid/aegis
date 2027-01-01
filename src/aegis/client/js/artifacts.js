@@ -25,7 +25,9 @@
 import { canvasOf, setupCanvas } from "./canvas-doc.js";
 import { stageFile } from "./attach.js";
 import { pageStateAll, pageStateDrop, pageStatePut } from "./devicestore.js";
-import { PARKED, UNREACHED, flushQueues, setupQueues, unsentFor } from "./markdown-queue.js";
+import {
+  PARKED, UNREACHED, flushQueues, sending, setupQueues, unsentFor,
+} from "./markdown-queue.js";
 import { unsentPanel } from "./markdown-unsent.js";
 import { cancelAsk, choose } from "./dialog.js";
 import { markNeedsNet } from "./net.js";
@@ -108,20 +110,23 @@ let waitOnline = async () => {};
 let local = () => true; // the key's session is on this server, not a linked one
 // A socket that stalls without closing answers nothing and keeps a queue
 // waiting on it: drop it, so the queue goes out again. The size term lets a
-// slow link that is still moving a page finish. A Send may also just take long,
-// while its session starts again: it costs one socket, not one every 10 s.
-const dropped = new Set(); // nonces of Sends a socket was already dropped for
-const WRITES = new Set(["markdown.state", "markdown.save", "markdown.send"]);
+// slow link that is still moving a page finish. A Send or a reopen may also just
+// take long, while its session starts again: it costs one socket, not one every
+// 10 s.
+const dropped = new Set(); // Sends and reopens a socket was already dropped for
+const WRITES = new Set([
+  "markdown.state", "markdown.save", "markdown.send", "session.send", "session.reopen",
+]);
 const STALL_MS = 10000;
 function queueCall(key, op, params) {
   const reply = call(op, params, key);
   if (!WRITES.has(op)) return reply;
-  const { nonce } = params;
-  if (dropped.has(nonce)) return reply;
+  const once = params?.nonce ?? (op === "session.reopen" ? `reopen ${key}` : undefined);
+  if (dropped.has(once)) return reply;
   const late = setTimeout(() => {
-    if (nonce) dropped.add(nonce);
+    if (once) dropped.add(once);
     drop();
-  }, STALL_MS + JSON.stringify(params).length / 4);
+  }, STALL_MS + JSON.stringify(params ?? {}).length / 4);
   return reply.finally(() => clearTimeout(late));
 }
 
@@ -504,7 +509,8 @@ const lists = new Set(); // WeakRef of each
 // Put into `card` the answers of page `id` that it cannot take. `reason` says
 // which of the page's rows to list: "closed" (an ended card) every row that is
 // stuck, "archived" every row, "missing" those, null (a card still live) the
-// ones the queue parked. `none` is the text shown when nothing waits.
+// ones the queue parked or left unconfirmed. `none` is the text shown when
+// nothing waits.
 export function unsentAnswers(card, id, key = keyNow(), { reason = "closed", none = "", done } = {}) {
   const list = document.createElement("div");
   list.unsent = { id, key, reason, none, done };
@@ -528,25 +534,31 @@ async function drawUnsent(list) {
     closed: (row) => row.why,
     archived: () => true,
     missing: (row) => row.why === "missing",
-  }[reason] ?? ((row) => Object.hasOwn(PARKED, row.why));
+  }[reason] ?? ((row) => row.message_nonce || Object.hasOwn(PARKED, row.why));
   const rows = (await unsentFor(key, id)).filter(listed);
   if (list.turn !== turn) return; // a newer draw is under way
   const before = [...list.children];
   const panels = rows.map((row) => {
     const why = reason ?? row.why;
+    // On a live card, a message no one confirmed says so, once it is not going.
+    const says = reason ?? (row.message_nonce && !sending(row.qid) ? "unconfirmed" : row.why);
     // A panel whose answers are the same stays, with what it last said.
     const shows = JSON.stringify([row.qid, why, row.draft]);
     const kept = before.find((panel) => panel.shows === shows);
-    if (kept) return kept;
+    if (kept) {
+      kept.querySelector(".unsent-why").textContent = PARKED[says] ?? PARKED.unconfirmed;
+      return kept;
+    }
     const panel = unsentPanel(row, {
       why,
-      call: (k, op, params) => call(op, params, k),
+      call: queueCall, // a stalled socket is dropped, and the press can be repeated
       done: (how) => {
         done?.(how);
         if (how === "sent" && why === "archived") go(`#s=${key}`); // it is open again
       },
     });
     panel.shows = shows;
+    panel.querySelector(".unsent-why").textContent = PARKED[says] ?? PARKED.unconfirmed;
     return panel;
   });
   if (panels.length !== before.length || panels.some((panel, i) => panel !== before[i]))

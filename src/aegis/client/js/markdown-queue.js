@@ -11,6 +11,10 @@
 // no card on screen too (flushQueues), and what it cannot deliver by itself
 // stays in its row, with `why`. A row leaves the device only when the server
 // accepts it or the person gives it up.
+//
+// A row the person is sending as a message carries message_nonce until the
+// message is confirmed: nothing else sends it meanwhile, since the message may
+// have arrived already. New answers drop the nonce, and the queue takes them.
 
 import {
   mdPageGet, mdPagePut, mdQueueAll, mdQueueDrop, mdQueueFor, mdQueueMark, mdQueuePut, mdQueueTake,
@@ -34,11 +38,14 @@ export const PARKED = {
   closed: "Not sent: the page was closed",
   archived: "Not sent: the session is archived",
   missing: "Not sent: the session no longer exists",
+  unconfirmed: "Not confirmed: sent as a message, and no answer came back",
 };
 // Never sent again. An archived session can be reopened, so it is tried.
 const GONE = new Set(["closed", "missing"]);
 const PREFIX = "aegis.md.";
 const LOCK_WAIT_MS = 1000; // a reloaded tab's old document may still be letting go
+const LET_GO_WAIT_MS = 4000; // another tab may be finishing what it sends
+const HELD = "Another tab has this page open and did not let go. Send from that tab, or close it.";
 const READ_WAIT_MS = 4000; // then a page the device holds opens without the answer
 const models = new Map(); // page -> {opening, model, carded}
 let round = Promise.resolve(); // the flushQueues under way, or the last one
@@ -53,6 +60,7 @@ const told = new Set(); // rows with no card anywhere, told once per page load
 const tabs = globalThis.BroadcastChannel ? new BroadcastChannel("aegis.md") : null;
 if (tabs)
   tabs.onmessage = ({ data }) => {
+    if (data?.letGo) return letGo(data.letGo);
     if (!data?.dropped) return recheck(data);
     forget(data.dropped); // another tab's person gave these answers up
     changed();
@@ -139,33 +147,100 @@ export async function discardUnsent(qid) {
   changed();
 }
 
-// The person sends `row` as a message instead: `send(nonce)` delivers it. Its
-// queue waits meanwhile, and the row keeps the nonce, so a second press after a
-// lost reply is the same message. The row goes only once `send` succeeded.
+// The person sends `row` as a message instead: `send(taken, landed)` delivers
+// the row as it is now, under its message_nonce, so a second press after a lost
+// reply is the same message. Its queue waits meanwhile, and what the message
+// spoke for leaves it only once `send` succeeded.
 export async function sendByHand(row, send) {
   if (byHand.has(row.qid)) return;
   byHand.add(row.qid);
   let release;
+  let later; // answers typed while the message went: not in it, so they stay
   try {
+    await models.get(pageOf(row.key, row.id))?.opening.catch(() => {});
     const model = holder(row.qid);
-    let nonce;
+    let taken;
     if (model) {
       await model.idle();
-      if (!model.draft.pending.length) return changed(); // it got there itself
-      nonce = await model.messageNonce();
+      if (!model.draft.pending.length) return; // it got there itself
+      taken = await model.asMessage();
     } else {
-      // Held for the length of the send, so no other tab takes it meanwhile.
-      if (navigator.locks) release = await hold(row.qid, { ifAvailable: true });
+      // Held for the length of the send, so no other tab sends it meanwhile.
+      if (navigator.locks) {
+        release = (await hold(row.qid, { ifAvailable: true })) ?? (await askFor(row.qid));
+        if (!release) throw new Error(HELD);
+      }
       const kept = (await mdQueueFor(row.key, row.id)).find((r) => r.qid === row.qid);
-      if (!kept) return changed();
-      nonce = kept.message_nonce ?? uuid();
-      if (!kept.message_nonce) await mdQueuePut({ ...kept, message_nonce: nonce });
+      if (!kept) return;
+      taken = { ...kept, message_nonce: kept.message_nonce ?? uuid() };
+      if (!kept.message_nonce) await mdQueuePut(taken);
     }
-    await send(nonce);
-    await discardUnsent(row.qid);
+    await send(taken, () => landed(taken));
+    if (model?.delivered(taken.items)) later = model;
+    else await discardUnsent(row.qid);
   } finally {
     release?.();
     byHand.delete(row.qid);
+    changed();
+  }
+  later?.resume();
+}
+
+export const sending = (qid) => byHand.has(qid);
+
+// Ask the tab that owns `qid` to let go of it, keeping the row. Resolves as
+// hold() does, with null when it does not: a frozen tab hears nothing.
+function askFor(qid) {
+  // Queued before the owner is asked, so the row is not claimed in between.
+  const wait = hold(qid, { signal: AbortSignal.timeout(LET_GO_WAIT_MS) });
+  tabs?.postMessage({ letGo: qid });
+  return wait;
+}
+
+function letGo(qid) {
+  if (byHand.has(qid)) return; // this tab's person is sending it
+  for (const { opening } of models.values())
+    opening.then((model) => model?.qid === qid && model.yieldRow(), () => {});
+}
+
+// Whether the Send that is all `row` holds reached the agent. Only an archived
+// session is asked: its page takes nothing new, so nothing goes out by this.
+async function landed({ key, id, draft }) {
+  const [head, ...rest] = draft.pending;
+  if (!head?.nonce || rest.length) return false;
+  const { nonce, attachments } = head;
+  try {
+    const reply = await call(key, "markdown.send", {
+      artifact_id: id, revision: draft.revision, version: draft.version, nonce, attachments,
+    });
+    return reply.accepted === true;
+  } catch (error) {
+    if (UNREACHED.has(error.code)) throw error;
+    return false;
+  }
+}
+
+// The page of an archived session cannot be read, but its queued Send may have
+// arrived before the archive. True when that was all the row held, which goes.
+async function arrived(key, id, row, report) {
+  const owned = await takeRow(key, id, row.qid, patient()); // open() let go of it
+  if (!owned) return false;
+  row.qid = owned.qid; // a new name without Web Locks
+  try {
+    const { draft } = owned.row;
+    const [head] = draft.pending;
+    const alone = { key, id, draft: { ...draft, pending: [head] } };
+    if (!(await landed(alone))) return false; // false for anything but a Send
+    draft.pending.shift();
+    if (draft.pending.length) await mdQueuePut(owned.row);
+    else await mdQueueDrop(owned.qid);
+    report.sent.push({ title: owned.row.title || "A page" });
+    changed();
+    return !draft.pending.length;
+  } catch {
+    return false; // out of reach: the row stays, and is asked again
+  } finally {
+    owned.release();
   }
 }
 
@@ -196,7 +271,7 @@ async function sweep(own) {
     if (!own(row.key)) continue;
     if (row.why === "missing") ask(report, row);
     // Without Web Locks nothing else says this tab's own rows are taken.
-    if (!holder(row.qid) && !GONE.has(row.why)) await flushRow(row, report);
+    if (!holder(row.qid) && !GONE.has(row.why) && !row.message_nonce) await flushRow(row, report);
   }
   return report;
 }
@@ -238,6 +313,7 @@ async function flushRow({ key, id, qid }, report) {
     // The page cannot be read any more: the row stays, and says why.
     const row = held?.row;
     const why = PARKED_BY[error.code] ?? "refused";
+    if (row && why === "archived" && (await arrived(key, id, row, report))) return;
     if (row && !UNREACHED.has(error.code) && row.why !== why && (await mdQueueMark(row.qid, why))) {
       changed();
       ask(report, { ...row, why });
@@ -327,7 +403,8 @@ async function open(key, id, claimRow) {
   // from it, and a draft built on an older read would conflict with that.
   const held = await claimRow();
   if (!held) return null;
-  const { qid, row, release } = held;
+  const { row } = held;
+  let { qid, release } = held; // a row handed to another tab is left for a new name
   // A queue the device refused to take over is still in the tab.
   let tabCopy = row ? null : PREFIX + key + "." + id;
   const local = row ? row.draft : JSON.parse(sessionStorage.getItem(tabCopy));
@@ -367,6 +444,7 @@ async function open(key, id, claimRow) {
   let flying = Promise.resolve(); // the flush under way, or the last one
   let written = Promise.resolve();
   let message = row?.message_nonce; // set while the answers wait to go as a message
+  let yielding = false; // another tab asked for the row
   const model = {
     key,
     id,
@@ -393,7 +471,10 @@ async function open(key, id, claimRow) {
     settled: () => written,
     idle: () => flying,
     row: () => ({ ...row, qid, key, id, title: model.title, draft, why: model.why, message_nonce: message }),
-    messageNonce,
+    asMessage,
+    delivered,
+    resume,
+    yieldRow,
     release,
   };
   // What the device opens this page from next time, with no connection.
@@ -427,10 +508,47 @@ async function open(key, id, claimRow) {
     written.then(changed);
     return written;
   }
-  async function messageNonce() {
+  // The row as a message, taken at one instant: its text, its nonce and the
+  // items it speaks for.
+  async function asMessage() {
     message ??= uuid();
+    const taken = { ...structuredClone(model.row()), items: [...draft.pending] };
     await persist();
-    return message;
+    return taken;
+  }
+  // The message that spoke for `items` arrived. True when later answers stay;
+  // with none, the caller drops the row.
+  function delivered(items) {
+    const later = draft.pending.filter((item) => !items.includes(item));
+    if (!later.length) return false;
+    draft.pending.splice(0, draft.pending.length, ...later);
+    message = undefined;
+    model.why = "";
+    return true;
+  }
+  // Another tab's person sends these answers: the row is theirs. What is on its
+  // way finishes first; then this model goes on under a new name with nothing
+  // queued, and its card reads the page again.
+  async function yieldRow() {
+    if (yielding) return;
+    yielding = true;
+    const name = uuid();
+    const next = (navigator.locks && (await hold(name, patient()))) || (() => {});
+    await flying;
+    for (let seen; seen !== written; ) await (seen = written);
+    yielding = false;
+    // What the device did not take is not in the row, so it stays here.
+    if (model.memory) return next();
+    release();
+    release = model.release = next;
+    qid = model.qid = name;
+    draft.pending.length = 0;
+    message = undefined;
+    model.why = "";
+    model.conflict = model.error = null;
+    model.invalid = false;
+    status("Another tab is sending these answers");
+    model.reload();
   }
   function status(text) {
     model.status = text;
@@ -537,7 +655,7 @@ async function open(key, id, claimRow) {
   }
   // Answers the flush under way, so a caller can wait for it.
   function flush() {
-    const held = GONE.has(model.why) || byHand.has(qid);
+    const held = GONE.has(model.why) || byHand.has(qid) || message || yielding;
     if (!busy && !held && !model.conflict && !model.error && !model.invalid) flying = drain();
     return flying;
   }
@@ -682,6 +800,7 @@ async function open(key, id, claimRow) {
     );
   }
   if (GONE.has(model.why)) model.status = PARKED[model.why];
+  else if (message && draft.pending.length) model.status = PARKED.unconfirmed;
   else if (draft.pending.length) flush();
   else model.status = model.copy ? `Saved copy r${draft.revision} · no connection` : "Saved r" + draft.revision;
   return model;

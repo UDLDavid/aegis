@@ -36,8 +36,8 @@ function element(tag, className, text = "") {
 }
 
 // `why` is one of PARKED's names; `call(key, op, params)` reaches the row's
-// session; `done(how)` hears "sent" or "discarded". A session that is gone has
-// no one to send to.
+// session; `done(how)` hears "sent", "arrived" (the queued Send had got there)
+// or "discarded". A session that is gone has no one to send to.
 export function unsentPanel(row, { why, call, done }) {
   const panel = element("div", "unsent");
   const text = answersText(row);
@@ -65,19 +65,24 @@ export function unsentPanel(row, { why, call, done }) {
       if (offline()) return;
       b.disabled = true;
       try {
-        await sendByHand(row, async (nonce) => {
-          const send = () => call(row.key, "session.send", { text, nonce });
+        let how = "sent";
+        await sendByHand(row, async (taken, landed) => {
+          // canvas: the server finds the nonce in the transcript, so a press
+          // after its restart is not delivered twice.
+          const message = { text: answersText(taken), nonce: taken.message_nonce, canvas: true };
+          const send = () => call(row.key, "session.send", message);
           try {
             await send();
           } catch (error) {
             if (error.code !== "archived") throw error;
+            if (await landed()) return void (how = "arrived");
             await call(row.key, "session.reopen").catch((e) => {
               if (e.code !== "not_archived") throw e; // someone else reopened it
             });
             await send();
           }
         });
-        done("sent");
+        done(how);
       } finally {
         b.disabled = false;
       }

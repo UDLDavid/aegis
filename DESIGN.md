@@ -1898,14 +1898,22 @@ out of reach or slow to answer, from the row and the page's last copy. The
 queues go out when a server's sessions arrive, with no card on screen. What
 the server refuses for good (the page closed, the session archived or gone)
 stays in its row with why, and the person copies it, sends it as a message or
-discards it (`markdown-unsent.js`): only that, or the server accepting it,
-removes an answer.
+discards it (`markdown-unsent.js`). An answer is removed only when the server
+accepts it or the person gives it up: Discard or Send as message there, Use
+published on a conflict, Discard send on a refused Send.
+
+Send as message takes the row from whichever tab owns it (asked over the
+`aegis.md` BroadcastChannel; without its release nothing is sent) and marks it
+with the message's nonce. While it is marked nothing else sends it, since the
+message may have arrived with its reply lost; new answers drop the mark. The
+nonce goes in the transcript (`session.send` with `canvas`), so a press after a
+server restart is still one message.
 
 Two server answers make a resent queue safe. `markdown.save` answers the same
 person's save, sent again on the same base while nothing has followed it, as
 it answered the first time, so a lost reply is not a conflict. `markdown.send`
-answers an accepted receipt again, even once the page is closed, and reserves
-nothing there.
+answers an accepted receipt again, even once the page is closed or the session
+archived, and reserves nothing there.
 
 Each send keeps its own files and state. While local grid saves
 are pending, the client can follow the captured state through consecutive
