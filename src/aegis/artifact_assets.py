@@ -168,19 +168,33 @@ def _digest(path: Path) -> tuple[str, int]:
 
 
 def _published(database: Path) -> list[tuple]:
-    """Every (name, sha256, file_id, stored) the page has published."""
+    """Every (name, sha256, file_id, stored, latest) the page has published;
+    ``latest`` marks the files of its last revision."""
     if not database.is_file():
         return []
     with closing(sqlite3.connect(database)) as db, db:
         db.execute(SCHEMA)
         return db.execute(
-            "SELECT name,sha256,file_id,stored FROM assets ORDER BY revision"
+            "SELECT name,sha256,file_id,stored,"
+            "revision=(SELECT max(revision) FROM sources) "
+            "FROM assets ORDER BY revision"
         ).fetchall()
+
+
+def _gone(js: str, present: list[str], last: list[str]) -> list[str]:
+    """The files of the last revision that ``js`` still names and the folder no
+    longer has: a reopened page has no folder, and publishing without them would
+    make every device delete them."""
+    # A new name may contain an old one ("new-a.mp4"), so those go first.
+    for name in sorted(present, key=len, reverse=True):
+        js = js.replace(name, "\n")
+    return [name for name in last if name not in present and name in js]
 
 
 def prepare(session, a, md: str, js: str) -> Prepared:
     """Check the files the page names in ``md``, then those in the folder whose
-    name appears in ``js``, and copy the ones the page does not have yet."""
+    name appears in ``js``, and copy the ones the page does not have yet. A file
+    of the last revision that ``js`` still names must be in the folder."""
     from .markdown_artifacts import path_for
 
     directory = folder(session, a)
@@ -193,6 +207,9 @@ def prepare(session, a, md: str, js: str) -> Prepared:
     )
     names = named(md)
     names += [n for n in present if n in js and n not in names]
+    published = _published(path_for(session, a))
+    last = [row[0] for row in published if row[4]]
+    names += [n for n in _gone(js, present, last) if n not in names]
     out = Prepared(unused=[n for n in present if n not in names])
 
     # A first look at the sizes, so that a page over a limit is not even read.
@@ -206,10 +223,9 @@ def prepare(session, a, md: str, js: str) -> Prepared:
         total += _checked(directory, name)
         _page_fits(name, total)
 
-    published = _published(path_for(session, a))
     contents: dict[str, set[str]] = {}
     copies: dict[str, tuple[str, str]] = {}
-    for name, sha256, file_id, stored in published:
+    for name, sha256, file_id, stored, _ in published:
         contents.setdefault(name, set()).add(sha256)
         copies[sha256] = (file_id, stored)
     # A file still being written may have grown since: what is recorded, and
@@ -277,7 +293,7 @@ def drop(state_root: Path, drafts: Path, log_id: str, artifact_id: str) -> None:
     from .markdown_artifacts import pages
 
     database = pages(state_root, log_id) / f"{artifact_id}.db"
-    for _, _, file_id, _ in _published(database):
+    for _, _, file_id, *_ in _published(database):
         _delete(state_root, file_id)
     shutil.rmtree(artifacts.draft_dir(drafts, artifact_id) / "assets", True)
 

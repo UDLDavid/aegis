@@ -106,6 +106,40 @@ async def test_a_file_the_script_names_is_published(world):  # noqa: F811
     assert [f["name"] for f in read["assets"]] == ["b.mp4", "c.mp4"]
 
 
+async def test_a_clip_only_the_script_names_is_not_dropped_silently(world):  # noqa: F811
+    a, made = await new_page(world)
+    write(made, "# Report\n", a=clip(1))
+    Path(made["paths"]["js"]).write_text('const first = "a.mp4";\n')
+    ok(await turn(a, mcp("artifact_send", id=made["id"], revision=0)))
+    # A closed page or an archived session leaves no assets/ folder.
+    await end(world, "session.close", a.log_id)
+    await end(world, "session.reopen", a.log_id)
+    a = world.session(a.log_id)
+    call = caller(world, a, made)
+
+    answer = await turn(a, mcp("artifact_update", id=made["id"], revision=1))
+
+    assert "no_asset" in answer and "a.mp4" in answer
+    assert (await call("markdown.read"))["revision"] == 1
+    write(made, "# Report\n", a=clip(1))
+    ok(await turn(a, mcp("artifact_update", id=made["id"], revision=1)))
+    assert [f["name"] for f in (await call("markdown.read"))["assets"]] == ["a.mp4"]
+
+
+@pytest.mark.parametrize("new", ["new-a.mp4", "take 2 a.mp4"])
+async def test_a_renamed_clip_is_not_taken_for_the_old_one(world, new):  # noqa: F811
+    a, made = await new_page(world)
+    write(made, "# Report\n", a=clip(1))
+    Path(made["paths"]["js"]).write_text('const first = "a.mp4";\n')
+    ok(await turn(a, mcp("artifact_send", id=made["id"], revision=0)))
+    (folder(made) / "a.mp4").unlink()
+    (folder(made) / new).write_bytes(clip(2))
+    Path(made["paths"]["js"]).write_text(f'const first = "{new}";\n')
+    ok(await turn(a, mcp("artifact_update", id=made["id"], revision=1)))
+    read = await caller(world, a, made)("markdown.read")
+    assert [f["name"] for f in read["assets"]] == [new]
+
+
 def build(made, case: str) -> str:
     """Lay out one refused case beside a good clip; returns the page."""
     assets = folder(made)
