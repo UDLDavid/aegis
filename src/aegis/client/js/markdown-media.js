@@ -18,6 +18,11 @@
 // (resumeMedia), else 15 s later while it is reachable. One the server answers
 // 404 for is not asked for again until the page is read again. A clip starts
 // over: nothing resumes inside one.
+//
+// A clip that arrives whole and is not what was listed costs its full size each
+// time, so it has waits of its own, which hearing the server does not cut: 15 s,
+// then 30 s, and after the third it is given up until the page is next shown or
+// its list changes.
 
 import {
   mdClipGet, mdClipPut, mdClipsFor, mdMediaAgain, mdMediaDrop, mdMediaOpen,
@@ -26,6 +31,7 @@ import {
 const LANES = 3;
 const STALL_MS = 30000;
 const RETRY_MS = 15000;
+const DAMAGED_TRIES = 3;
 // The one shape /files and /via serve: a linked server's list is not trusted to
 // name any other address on this origin.
 const SENT = /^\/files\/[A-Za-z0-9_-]+\/[^/?#]+$/;
@@ -50,6 +56,9 @@ export function resumeMedia(own) {
 export const movedAt = () => moved;
 
 const pageOf = (key, id) => `${key}\n${id}`;
+
+// The download ended and is not the clip the page lists.
+class Damaged extends Error {}
 
 // `assets` is the page's list as markdown.read gave it: empty when the page has
 // no files, and absent when this device does not know, which removes nothing.
@@ -86,6 +95,8 @@ class Media {
   #lost = new Set(); // the server answered 404
   #failed = new Set(); // did not arrive whole: waits for the next round
   #retry = 0; // the timer of that round
+  #damaged = new Map(); // fingerprint -> times it arrived damaged
+  #cooling = new Map(); // fingerprint -> the timer of its wait
   #broken = new Set(); // names this device cannot play
   #partial = new Map(); // fingerprint -> {bytes, stop} while it downloads
   #waiters = new Map(); // fingerprint -> [resolve] of the takes under way
@@ -110,6 +121,7 @@ class Media {
       if (!this.#files.some((file) => file.sha256 === sha)) this.#give(sha, null);
     this.#failed.clear();
     this.#lost.clear();
+    this.#pardon();
     this.#refresh(after);
   }
 
@@ -124,7 +136,7 @@ class Media {
 
   get status() {
     const out = { state: "ready", done: 0, total: this.#files.length, bytes: 0, of: 0, held: 0, failed: [...this.#broken] };
-    let left = 0, lost = 0, failed = 0;
+    let left = 0, lost = 0, failed = 0, damaged = 0;
     for (const { sha256: sha, size, url } of this.#files) {
       out.of += size;
       if (this.#held.has(sha) || this.#memory.has(sha)) {
@@ -136,15 +148,17 @@ class Media {
       out.bytes += this.#partial.get(sha)?.bytes ?? 0;
       if (this.#gone.has(sha)) continue;
       if (this.#lost.has(sha) || !url) lost++;
+      else if (this.#givenUp(sha)) damaged++;
       else {
         left++;
-        if (this.#failed.has(sha)) failed++;
+        if (this.#failed.has(sha) || this.#cooling.has(sha)) failed++;
       }
     }
     if (!this.#keeps) out.state = "unkept";
     else if (left) out.state = failed === left ? "waiting" : "loading";
     else if (this.#gone.size) out.state = "deleted";
     else if (lost) out.state = "missing";
+    else if (damaged) out.state = "damaged";
     return out;
   }
 
@@ -180,6 +194,7 @@ class Media {
     await mdMediaAgain(this.key, this.id);
     this.#gone.clear();
     this.#failed.clear();
+    this.#pardon();
     this.why = "";
     this.#tell({ again: true });
     this.#changed();
@@ -198,6 +213,7 @@ class Media {
     for (const sha of [...this.#waiters.keys()]) this.#give(sha, null);
     this.#files = [];
     clearTimeout(this.#retry);
+    this.#pardon();
   }
 
   // Try again what did not arrive.
@@ -215,6 +231,27 @@ class Media {
       if (reachable(this.key)) this.resume();
       else this.#retryLater();
     }, RETRY_MS);
+  }
+
+  #givenUp(sha) {
+    return this.#damaged.get(sha) >= DAMAGED_TRIES;
+  }
+
+  // Count one more damaged download: wait longer for the next, or give up.
+  #strike(sha) {
+    const times = (this.#damaged.get(sha) ?? 0) + 1;
+    this.#damaged.set(sha, times);
+    if (this.#givenUp(sha)) return this.#give(sha, null);
+    this.#cooling.set(sha, setTimeout(() => {
+      this.#cooling.delete(sha);
+      this.#ready.then(() => this.#pump());
+    }, RETRY_MS * 2 ** (times - 1)));
+  }
+
+  #pardon() {
+    for (const timer of this.#cooling.values()) clearTimeout(timer);
+    this.#cooling.clear();
+    this.#damaged.clear();
   }
 
   // Another tab stored a clip, wants one, or changed what is deleted.
@@ -283,7 +320,7 @@ class Media {
       this.#held.delete(sha); // another tab deleted it
     }
     const file = this.#files.find((f) => f.sha256 === sha);
-    if (!file?.url || this.#lost.has(sha)) return this.#give(sha, null);
+    if (!file?.url || this.#lost.has(sha) || this.#givenUp(sha)) return this.#give(sha, null);
     if (this.#gone.has(sha)) return;
     this.#urgent.push(sha);
     this.#tell({ want: sha });
@@ -293,6 +330,7 @@ class Media {
   #needs({ sha256: sha, url }) {
     return Boolean(url) && !this.#held.has(sha) && !this.#memory.has(sha) && !this.#gone.has(sha) &&
       !this.#lost.has(sha) && !this.#failed.has(sha) && !this.#partial.has(sha) &&
+      !this.#cooling.has(sha) && !this.#givenUp(sha) &&
       (this.#keeps || this.#waiters.has(sha));
   }
 
@@ -358,15 +396,17 @@ class Media {
         patience();
         chunks.push(read.value);
         part.bytes += read.value.length;
-        if (part.bytes > size) throw new Error(`${name} is larger than listed`);
+        if (part.bytes > size) throw new Damaged(`${name} is larger than listed`);
         this.#changed();
       }
       clearTimeout(stall);
       const blob = new Blob(chunks, { type });
-      if (blob.size !== size || (await sha256(blob)) !== sha) throw new Error(`${name} did not arrive whole`);
+      if (blob.size !== size || (await sha256(blob)) !== sha) throw new Damaged(`${name} did not arrive whole`);
       await this.#store(file, blob);
-    } catch {
-      if (!this.#gone.has(sha)) this.#failed.add(sha);
+    } catch (error) {
+      if (this.#gone.has(sha)) return;
+      if (error instanceof Damaged) this.#strike(sha);
+      else this.#failed.add(sha);
     } finally {
       clearTimeout(stall);
       this.#partial.delete(sha);

@@ -398,6 +398,44 @@ def test_a_damaged_clip_is_not_kept(server, page):  # noqa: F811
     plays(page, "a.mp4")
 
 
+def test_a_clip_that_stays_damaged_is_given_up(server, page):  # noqa: F811
+    tries = []
+
+    def answer(route):
+        tries.append(route)
+        response = route.fetch()
+        body = response.body()
+        route.fulfill(response=response, body=body[:-1] + bytes([body[-1] ^ 1]))
+
+    def later(seconds: int) -> None:
+        page.wait_for_timeout(300)  # the round ends and sets its timer
+        page.clock.fast_forward(seconds * 1000)
+        page.wait_for_timeout(700)
+
+    page.route("**/files/**", answer)
+    page.clock.install()
+    media(page, server, big("a.mp4"))
+    line = page.locator(LINE)
+    expect(line).to_contain_text("goes on when the connection is back")
+    later(16)
+    assert len(tries) == 2
+    later(16)  # the second wait is longer
+    assert len(tries) == 2
+    later(16)
+    assert len(tries) == 3
+    expect(line).to_contain_text("arrives damaged from the server")
+    expect(video(page, "a.mp4")).to_have_attribute("data-asset-state", "missing")
+    # Neither time nor the server being heard again asks for it.
+    page.evaluate(
+        "async () => (await import('/static/js/markdown-media.js')).resumeMedia(() => true)"
+    )
+    later(600)
+    assert len(tries) == 3
+    # Showing the page again does.
+    page.locator(".acard .view").click()
+    waits(page, lambda: len(tries) == 4)
+
+
 def test_a_clip_that_cannot_be_decoded_is_named(server, page):  # noqa: F811
     clips = {"bad.mp4": bytes(1000), "good.mp4": clip(1)}
     md = FORM + "\n\n" + videos(*clips)

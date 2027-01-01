@@ -31,6 +31,7 @@ function mediaLine() {
       ready: `Media on this device · ${mb(of)} MB`,
       deleted: `Media deleted from this device${REASONS[media.why] ?? ""} · ${mb(of - held)} MB to download${here}`,
       missing: "The server no longer has this page's media. Ask the agent to publish it again." + here,
+      damaged: "Some media arrives damaged from the server. Open the page again to retry." + here,
       unkept: "This device cannot keep the media. It plays while you are connected." + here,
     }[state];
     if (failed.length) text += ` · ${failed.join(", ")} cannot be played on this device`;
