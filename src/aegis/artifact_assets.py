@@ -11,8 +11,13 @@ the page's database lists the files of each revision.
 - A name means one content for the life of the page: a device keeps what it
   downloaded, so changed content needs a new name.
 - ``prepare`` checks everything before the first copy and hashes what it copied;
-  a publish that is refused or fails leaves no copy behind (``discard``). Both
-  block on the disk, so callers run them in a thread.
+  a publish that is refused or fails leaves no copy behind (``discard``).
+- A page's files end with it: closing it, or archiving its session, deletes the
+  copies and the draft's ``assets/`` folder (``drop``, ``drop_session``). The
+  rows stay, so a read says which files are gone (``url`` is None) and a
+  reopened page publishes them again.
+- Everything that copies, hashes or deletes blocks on the disk, so callers run
+  it in a thread.
 """
 
 from __future__ import annotations
@@ -244,6 +249,29 @@ def discard(state_root: Path, prepared: Prepared) -> None:
     """Remove the copies made for a publish that did not happen."""
     for file_id in prepared.new:
         _delete(state_root, file_id)
+
+
+def drop(state_root: Path, drafts: Path, log_id: str, artifact_id: str) -> None:
+    """Delete a page's copies and its draft's ``assets/``. The rows stay, and
+    what is already gone is no error."""
+    from .markdown_artifacts import pages
+
+    database = pages(state_root, log_id) / f"{artifact_id}.db"
+    for _, _, file_id, _ in _published(database):
+        _delete(state_root, file_id)
+    shutil.rmtree(artifacts.draft_dir(drafts, artifact_id) / "assets", True)
+
+
+def drop_session(
+    state_root: Path, drafts: Path, log_id: str, unpublished: tuple[str, ...] = ()
+) -> None:
+    """``drop`` every page of a session. ``unpublished`` names the drafts never
+    published, which have no database to be found by."""
+    from .markdown_artifacts import pages
+
+    published = {p.stem for p in pages(state_root, log_id).glob("art-*.db")}
+    for artifact_id in published.union(unpublished):
+        drop(state_root, drafts, log_id, artifact_id)
 
 
 def record(db: sqlite3.Connection, revision: int, rows: list[dict]) -> None:

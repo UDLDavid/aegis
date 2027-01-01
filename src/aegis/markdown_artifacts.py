@@ -50,8 +50,13 @@ def draft(session, a):
     return dict(id=a.id, title=a.title, revision=0, paths=paths)
 
 
+def pages(state_root: Path, log_id: str) -> Path:
+    """The folder of a session's page databases, one per artifact."""
+    return state_root / "markdown" / log_id
+
+
 def path_for(session, a):
-    return session.state_root / "markdown" / session.log_id / f"{a.id}.db"
+    return pages(session.state_root, session.log_id) / f"{a.id}.db"
 
 
 @contextmanager

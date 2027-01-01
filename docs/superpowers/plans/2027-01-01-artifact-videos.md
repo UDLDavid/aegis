@@ -202,7 +202,7 @@ Expected: FAIL.
 **Interfaces:**
 - Produces: `drop(state_root, drafts: Path, log_id, artifact_id)` and `drop_session(state_root, drafts: Path, log_id)`. Both remove `files/<file_id>`, `file-sessions/<file_id>` and the draft's `assets/` folder, keep the table's rows, and never raise for a file already gone.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 async def test_closing_a_page_deletes_its_files(world):
@@ -219,13 +219,13 @@ async def test_a_failed_delete_does_not_stop_an_archive(world, monkeypatch):
     # drop_session raises OSError: the session is archived and the error is logged.
 ```
 
-- [ ] **Step 2: Run them and see them fail.** Run: `uv run pytest -q tests/test_artifact_assets.py -k "closing or archiving or failed_delete"`
+- [x] **Step 2: Run them and see them fail.** Run: `uv run pytest -q tests/test_artifact_assets.py -k "closing or archiving or failed_delete"`
 
-- [ ] **Step 3: Implement.** `artifact.close` calls `drop` in a thread once the close is recorded. `Registry.close` calls `drop_session` in a thread after it has published the archive row, inside `try` with `log.exception`. A handoff archives through the same function, so it needs nothing of its own.
+- [x] **Step 3: Implement.** `artifact.close` calls `drop` in a thread once the close is recorded. `Registry.close` calls `drop_session` in a thread after it has published the archive row, inside `try` with `log.exception`. A handoff archives through the same function, so it needs nothing of its own.
 
-- [ ] **Step 4: Run the whole file and `tests/test_artifacts_e2e.py`.** Expected: PASS.
+- [x] **Step 4: Run the whole file and `tests/test_artifacts_e2e.py`.** Expected: PASS.
 
-- [ ] **Step 5: Commit** `feat(artifacts): delete a page's files when it closes or its session is archived (#1312)`
+- [x] **Step 5: Commit** `feat(artifacts): delete a page's files when it closes or its session is archived (#1312)`
 
 ---
 

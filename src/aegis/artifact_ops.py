@@ -278,7 +278,11 @@ def register_artifact_ops(app: App) -> None:
         published = False
         try:
             # The page or its session may have ended while the files were copied.
-            if a.status != status or s.archived:
+            # A draft that was discarded keeps its status but leaves the board.
+            ended = s.artifacts.items.get(a.id) is not a or (
+                a.status not in (status, "live")
+            )
+            if ended or s.archived:
                 raise OpError("not_live", f"{a.id} was closed while it was published")
             out = md.publish(s, a, base, draft=draft, assets=prepared.rows)
             published = "error" not in out
@@ -514,6 +518,8 @@ def register_artifact_ops(app: App) -> None:
         if draft:
             run = asyncio.to_thread
             await run(artifacts.drop_draft, s.drafts, p.id)
+        else:
+            await asyncio.to_thread(assets.drop, s.state_root, s.drafts, s.log_id, p.id)
         return "closed"
 
     # -- the page, through the bridge ----------------------------------------------

@@ -1,16 +1,19 @@
 """The files an artifact page publishes with it (#1312): video, audio and images
 in the draft's ``assets/`` folder."""
 
+import asyncio
 import hashlib
 import struct
+import threading
 from pathlib import Path
 
 import httpx
 import pytest
 
 from aegis.markdown_artifacts import compatible
-from aegis.ops import Caller
+from aegis.ops import Caller, OpError
 
+from .conftest import until
 from .test_agents import mcp, turn
 from .test_artifacts_e2e import arts, ok, world  # noqa: F401
 
@@ -278,3 +281,121 @@ def test_text_around_a_card_stays_free_on_a_page_with_clips(html):
     new = old | dict(md=html + "Other words.\n\n" + VIDEO.format("a.mp4") + "\n")
     assert compatible(old, new)
     assert compatible(old, old | dict(md=html + "Other words.\n"))
+
+
+async def published(w, session=None, /, **files):
+    """A published page naming each of ``files``; returns its session, what
+    create answered and a person's calls on it."""
+    a = session or await w.spawn()
+    made = ok(await turn(a, mcp("artifact_create", title="Report", format="markdown")))
+    write(made, page(*[f"{name}.mp4" for name in files]), **files)
+    ok(await turn(a, mcp("artifact_send", id=made["id"], revision=0)))
+    return a, made, caller(w, a, made)
+
+
+async def url_of(call) -> str:
+    return (await call("markdown.read"))["assets"][0]["url"]
+
+
+async def end(w, op: str, log_id: str) -> None:
+    await w.app.registry.call(op, dict(log_id=log_id), Caller("user"))
+
+
+async def test_closing_a_page_deletes_its_files(world, tmp_path, caplog):  # noqa: F811
+    a, first, call = await published(world, a=clip(1))
+    _, _, other = await published(world, a, a=clip(1))
+    (tmp_path / "a.mp4").write_bytes(clip(1))
+    said = ok(await turn(a, mcp("file_send", paths=[str(tmp_path / "a.mp4")])))
+    sent = said[0]["url"]
+    gone, kept = await url_of(call), await url_of(other)
+    draft = Path(first["assets"]).parent
+
+    await turn(a, mcp("artifact_close", id=first["id"]))
+
+    assert (await get(world, gone)).status_code == 404
+    assert (await get(world, kept)).status_code == 200
+    assert (await get(world, sent)).status_code == 200
+    assert not (draft / "assets").exists() and (draft / "artifact.md").exists()
+    read = ok(await turn(a, mcp("artifact_read", id=first["id"])))
+    assert read["assets"][0]["url"] is None
+    # Deleting what is already gone is not an error.
+    await end(world, "session.close", a.log_id)
+    assert (await get(world, kept)).status_code == 404
+    assert "files" not in caplog.text
+
+
+async def test_archiving_deletes_them_and_reopening_says_so(world):  # noqa: F811
+    a, made, call = await published(world, a=clip(1))
+    # A draft never published is unreachable once archived: its files go too.
+    unsent = ok(await turn(a, mcp("artifact_create", title="B", format="markdown")))
+    write(unsent, page("b.mp4"), b=clip(2))
+    url = await url_of(call)
+
+    await end(world, "session.close", a.log_id)
+
+    assert (await get(world, url)).status_code == 404
+    assert not Path(made["assets"]).exists() and not Path(unsent["assets"]).exists()
+    assert Path(unsent["paths"]["md"]).exists()
+
+    await end(world, "session.reopen", a.log_id)
+    a = world.session(a.log_id)
+    assert await url_of(call) is None
+    write(made, page("a.mp4"), a=clip(1))
+    ok(await turn(a, mcp("artifact_update", id=made["id"], revision=1)))
+    url = await url_of(call)
+    assert (await get(world, url)).content == clip(1)
+
+
+async def test_a_failed_delete_does_not_stop_an_archive(
+    world,  # noqa: F811
+    monkeypatch,
+    caplog,
+):
+    from aegis import artifact_assets
+
+    def broken(*args, **kwargs):
+        raise OSError("disk gone")
+
+    a, _, _ = await published(world, a=clip(1))
+    monkeypatch.setattr(artifact_assets, "drop_session", broken)
+    await end(world, "session.close", a.log_id)
+    assert a.log_id in world.app.sessions.archived
+    assert "disk gone" in caplog.text
+
+
+@pytest.mark.parametrize("how", ["artifact_close", "draft_close", "session.close"])
+async def test_a_page_ended_while_its_files_are_copied(world, monkeypatch, how):  # noqa: F811
+    from aegis import artifact_assets
+
+    a, made = await new_page(world)
+    write(made, page("a.mp4"), a=clip(1))
+    agent = Caller("agent", a.log_id)
+    call = world.app.registry.call
+    if how == "artifact_close":
+        await call("artifact.send", dict(id=made["id"], revision=0), agent)
+        write(made, page("a.mp4", "b.mp4"), b=clip(2))
+    before = stored(world)
+    copied, ended = threading.Event(), threading.Event()
+    real = artifact_assets.prepare
+
+    def slow(*args):
+        out = real(*args)
+        copied.set()
+        assert ended.wait(10)
+        return out
+
+    monkeypatch.setattr(artifact_assets, "prepare", slow)
+    op = "artifact.update" if how == "artifact_close" else "artifact.send"
+    publishing = asyncio.create_task(
+        call(op, dict(id=made["id"], revision=int(how == "artifact_close")), agent)
+    )
+    await until(copied.is_set, timeout=10, what="the copies")
+    if how == "session.close":
+        await end(world, how, a.log_id)
+    else:
+        await call("artifact.close", dict(id=made["id"]), agent)
+    ended.set()
+    with pytest.raises(OpError) as err:
+        await publishing
+    assert err.value.code == "not_live"
+    assert stored(world) <= before
