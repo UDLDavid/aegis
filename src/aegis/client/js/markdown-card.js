@@ -1,4 +1,4 @@
-import { themeVars } from "./artifacts.js";
+import { themeVars, unsentAnswers } from "./artifacts.js";
 import { artifactEditor } from "./artifact-editor.js";
 import { interactive } from "./artifact-runtime.js";
 import { livePreview } from "./artifact-preview.js";
@@ -20,14 +20,18 @@ export async function mountMarkdown(stage, key, id, upload) {
   const status = document.createElement("span");
   status.setAttribute("role", "status");
   const notice = document.createElement("div");
+  const owed = document.createElement("div"); // answers the page cannot take
   const edit = document.createElement("div");
   edit.className = "markdown-edit";
   const run = document.createElement("div");
   run.className = "markdown-run";
-  stage.append(controls, tabs, notice, run, edit);
+  stage.append(controls, tabs, notice, owed, run, edit);
   const model = await openQueue(key, id);
   const {draft} = model;
   if (!stage.isConnected) return;
+  unsentAnswers(owed, id, key, {reason: null});
+  // Its session was archived when it last tried: it may be open again.
+  if (model.why === "archived") model.flush();
   // Move the existing CodeMirror views to retain selection, composition and undo.
   const editor = await (model.editor ??= artifactEditor(edit, draft.files, () => {
     draft.files = editor.files();

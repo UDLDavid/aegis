@@ -377,24 +377,34 @@ def accept(store, nonce):
     )
 
 
+def receipt_for(store, p):
+    """The receipt this request's nonce already has, or None. A nonce that
+    names other content is refused."""
+    row = store.execute(
+        "SELECT receipt,accepted FROM sends WHERE nonce=?", (p.nonce,)
+    ).fetchone()
+    if not row:
+        return None
+    receipt = json.loads(row[0])
+    if any(receipt[k] != v for k, v in p.model_dump(exclude={"log_id"}).items()):
+        raise OpError("nonce_conflict", "That request already names different content")
+    return receipt | dict(accepted=bool(row[1]))
+
+
+def delivered(session, p):
+    with receipts(session) as store:
+        receipt = receipt_for(store, p)
+    return receipt if receipt and receipt["accepted"] else None
+
+
 def reserve(session, a, p):
     # The ordinary message lane scopes nonces to the session, not the card.
     with receipts(session) as store:
         # Reservations now run in worker threads. A concurrent retry must
         # observe the first receipt before deciding whether to insert.
         store.execute("BEGIN IMMEDIATE")
-        row = store.execute(
-            "SELECT receipt,accepted FROM sends WHERE nonce=?", (p.nonce,)
-        ).fetchone()
-        if row:
-            receipt = json.loads(row[0])
-            if any(
-                receipt[k] != v for k, v in p.model_dump(exclude={"log_id"}).items()
-            ):
-                raise OpError(
-                    "nonce_conflict", "That request already names different content"
-                )
-            return receipt | dict(accepted=bool(row[1]))
+        if receipt := receipt_for(store, p):
+            return receipt
         previous = store.execute(
             "SELECT receipt FROM sends WHERE accepted AND artifact=? ORDER BY rowid DESC LIMIT 1",
             (a.id,),
@@ -459,7 +469,13 @@ def register(app):
 
     @app.registry.op("markdown.send", Send, names=(("log_id", "session"),))
     async def send(p: Send, caller):
-        session, a = resolve(app, p)
+        session, a = resolve(app, p, reading=True)
+        if a.status != "live":
+            # A Send whose reply was lost, asked again after the page closed,
+            # still hears that it arrived. Nothing new is reserved there.
+            if receipt := await asyncio.to_thread(delivered, session, p):
+                return receipt
+            raise OpError("not_live", f"{a.id} is {a.status}")
         receipt = await asyncio.to_thread(reserve, session, a, p)
         if receipt.get("error") or receipt["accepted"]:
             return receipt

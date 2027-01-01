@@ -167,6 +167,44 @@ async def test_a_send_on_answers_that_moved_is_a_conflict(world):  # noqa: F811
     assert (await send(late, 2, 2))["accepted"]
 
 
+async def test_an_accepted_send_is_answered_after_the_page_closed(world):  # noqa: F811
+    # The reply was lost and the agent closed the page before the browser asked
+    # again: it must hear that the Send arrived, not offer the answers as unsent.
+    from uuid import uuid4
+    from aegis.ops import OpError
+
+    a = await world.spawn()
+    draft = ok(await turn(a, mcp("artifact_create", title="Test", format="markdown")))
+    aid = draft["id"]
+    ok(await turn(a, mcp("artifact_send", id=aid, revision=0)))
+
+    def send(nonce, **changes):
+        params = dict(
+            log_id=a.log_id,
+            artifact_id=aid,
+            revision=1,
+            version=0,
+            nonce=nonce,
+            attachments=[],
+        )
+        return world.app.registry.call(
+            "markdown.send", params | changes, Caller("user")
+        )
+
+    done = str(uuid4())
+    receipt = await send(done)
+    await turn(a, mcp("artifact_close", id=aid))
+    again = await send(done)
+    assert again == receipt and again["accepted"] is True
+    for nonce, changes, code in (
+        (str(uuid4()), {}, "not_live"),
+        (done, dict(version=1), "nonce_conflict"),
+    ):
+        with pytest.raises(OpError) as err:
+            await send(nonce, **changes)
+        assert err.value.code == code
+
+
 @pytest.mark.parametrize(
     "html", ["<input>", "<div><input></div>", "<label>Qty<input></label>"]
 )

@@ -1086,6 +1086,8 @@ function sessionHandlers(server) {
           const prev = app.state.sessions.get(w.key);
           if (!prev) setChanged = true;
           app.state.sessions.set(w.key, w);
+          // Perhaps reopened: its Markdown pages and what they owe try again.
+          if (!prev) artifacts.flushMarkdown((key) => key === w.key);
           // The mount's working transition (m1): a full layout reports
           // turnStart/turnEnd for every session it knows (m6).
           app.noteTurn(w.key, prev, w);

@@ -9,7 +9,8 @@
 // server out of reach a page opens from the device, its row first and then its
 // copy, and is a `copy` until the server has been heard. A queue goes out with
 // no card on screen too (flushQueues), and what it cannot deliver by itself
-// stays in its row, with `why`.
+// stays in its row, with `why`. A row leaves the device only when the server
+// accepts it or the person gives it up.
 
 import {
   mdPageGet, mdPagePut, mdQueueAll, mdQueueDrop, mdQueueFor, mdQueueMark, mdQueuePut, mdQueueTake,
@@ -24,6 +25,18 @@ const QUEUED = "Send queued on this device · goes out when the connection is ba
 const QUEUED_UNKEPT = "Send queued · goes out when the connection is back";
 // Refusals of a Send that sending again cannot change: only discarding it can.
 const INVALID = new Set(["table_policy", "bad_params", "no_upload"]);
+// Refusals that say where the answers stand: nothing takes them any more, and
+// the person gets their text (markdown-unsent.js).
+const PARKED_BY = {
+  not_live: "closed", archived: "archived", no_session: "missing", no_artifact: "missing",
+};
+export const PARKED = {
+  closed: "Not sent: the page was closed",
+  archived: "Not sent: the session is archived",
+  missing: "Not sent: the session no longer exists",
+};
+// Never sent again. An archived session can be reopened, so it is tried.
+const GONE = new Set(["closed", "missing"]);
 const PREFIX = "aegis.md.";
 const LOCK_WAIT_MS = 1000; // a reloaded tab's old document may still be letting go
 const READ_WAIT_MS = 4000; // then a page the device holds opens without the answer
@@ -33,10 +46,17 @@ let call = async () => {};
 let changed = () => {};
 let moved = null; // the takeover of the older queue, once per page load
 let asked = false; // for storage the browser will not clear, once per page load
+const byHand = new Set(); // rows the person is sending as a message right now
+const told = new Set(); // rows with no card anywhere, told once per page load
 // Tabs of this browser tell each other that a queue which was held back has gone
 // out: a card with nothing of its own then reads the page again.
 const tabs = globalThis.BroadcastChannel ? new BroadcastChannel("aegis.md") : null;
-if (tabs) tabs.onmessage = ({ data }) => recheck(data);
+if (tabs)
+  tabs.onmessage = ({ data }) => {
+    if (!data?.dropped) return recheck(data);
+    forget(data.dropped); // another tab's person gave these answers up
+    changed();
+  };
 
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const filesOf = ({ md, css, js }) => ({ md, css, js });
@@ -90,6 +110,65 @@ function recheck(page, from = null) {
   if (model && model !== from && !model.draft.pending.length) model.reached();
 }
 
+const holder = (qid) => [...models.values()].find((e) => e.model?.qid === qid)?.model;
+
+// Empty this tab's model of the row `qid` and forget it, so nothing writes the
+// row again; a card that shows it reads the page afresh.
+function forget(qid) {
+  const model = holder(qid);
+  if (!model) return;
+  const shown = model.onScreen();
+  const dropped = model.drop();
+  closeQueue(model);
+  return shown ? dropped.then(model.reload) : dropped;
+}
+
+// The queues of one page that this device holds, with the one this tab could
+// not store.
+export async function unsentFor(key, id) {
+  const rows = await mdQueueFor(key, id);
+  const model = models.get(pageOf(key, id))?.model;
+  if (!model?.memory || !model.draft.pending.length) return rows;
+  return [...rows.filter((row) => row.qid !== model.qid), model.row()];
+}
+
+// The person gave these answers up.
+export async function discardUnsent(qid) {
+  await (forget(qid) ?? mdQueueDrop(qid));
+  tabs?.postMessage({ dropped: qid });
+  changed();
+}
+
+// The person sends `row` as a message instead: `send(nonce)` delivers it. Its
+// queue waits meanwhile, and the row keeps the nonce, so a second press after a
+// lost reply is the same message. The row goes only once `send` succeeded.
+export async function sendByHand(row, send) {
+  if (byHand.has(row.qid)) return;
+  byHand.add(row.qid);
+  let release;
+  try {
+    const model = holder(row.qid);
+    let nonce;
+    if (model) {
+      await model.idle();
+      if (!model.draft.pending.length) return changed(); // it got there itself
+      nonce = await model.messageNonce();
+    } else {
+      // Held for the length of the send, so no other tab takes it meanwhile.
+      if (navigator.locks) release = await hold(row.qid, { ifAvailable: true });
+      const kept = (await mdQueueFor(row.key, row.id)).find((r) => r.qid === row.qid);
+      if (!kept) return changed();
+      nonce = kept.message_nonce ?? uuid();
+      if (!kept.message_nonce) await mdQueuePut({ ...kept, message_nonce: nonce });
+    }
+    await send(nonce);
+    await discardUnsent(row.qid);
+  } finally {
+    release?.();
+    byHand.delete(row.qid);
+  }
+}
+
 // The server answers again for the sessions `own(key)` accepts: every queue
 // they have on this device goes out. Answers {sent, asks}: the Sends accepted
 // with no card to show it, and the queues that newly need the person. Rounds
@@ -114,19 +193,28 @@ async function sweep(own) {
     }),
   );
   for (const row of await mdQueueAll()) {
+    if (!own(row.key)) continue;
+    if (row.why === "missing") ask(report, row);
     // Without Web Locks nothing else says this tab's own rows are taken.
-    const mine = [...models.values()].some((e) => e.model?.qid === row.qid);
-    if (own(row.key) && !mine) await flushRow(row, report);
+    if (!holder(row.qid) && !GONE.has(row.why)) await flushRow(row, report);
   }
   return report;
 }
 
+// A queue that newly needs the person. One whose session is gone has no card to
+// be found on, so it is told once in each page load while it is there.
+function ask(report, { qid, key, id, title, why }) {
+  if (why === "missing") {
+    if (told.has(qid)) return;
+    told.add(qid);
+  }
+  report.asks.push({ qid, key, id, title: title || "A page", why });
+}
+
 // What `model` did since `before` that no card says.
 function tell(report, model, before, asks = true) {
-  const { qid, key, id, why } = model;
-  const title = model.title || "A page";
-  if (model.sends > before.sends) report.sent.push({ title });
-  if (asks && why && why !== before.why) report.asks.push({ qid, key, id, title, why });
+  if (model.sends > before.sends) report.sent.push({ title: model.title || "A page" });
+  if (asks && model.why && model.why !== before.why) ask(report, model);
 }
 
 // One row nothing holds, sent through a model with no card. A card that opens
@@ -149,9 +237,10 @@ async function flushRow({ key, id, qid }, report) {
   } catch (error) {
     // The page cannot be read any more: the row stays, and says why.
     const row = held?.row;
-    if (row && !UNREACHED.has(error.code) && row.why !== "refused" && (await mdQueueMark(row.qid, "refused"))) {
+    const why = PARKED_BY[error.code] ?? "refused";
+    if (row && !UNREACHED.has(error.code) && row.why !== why && (await mdQueueMark(row.qid, why))) {
       changed();
-      report.asks.push({ qid: row.qid, key, id, title: row.title || "A page", why: "refused" });
+      ask(report, { ...row, why });
     }
     return;
   }
@@ -192,6 +281,7 @@ function hold(qid, options) {
 // gone. Without Web Locks (plain http) owning a row is renaming it: a live tab
 // that had it writes a row of its own next time, and overwrites nothing.
 async function takeRow(key, id, qid, options) {
+  if (byHand.has(qid)) return null;
   if (!navigator.locks) {
     const row = await mdQueueTake(qid, uuid());
     return row && { qid: row.qid, row, release: () => {} };
@@ -276,6 +366,7 @@ async function open(key, id, claimRow) {
   let heldBack = Boolean(unsent); // left from before, or the server was out of reach
   let flying = Promise.resolve(); // the flush under way, or the last one
   let written = Promise.resolve();
+  let message = row?.message_nonce; // set while the answers wait to go as a message
   const model = {
     key,
     id,
@@ -287,7 +378,8 @@ async function open(key, id, claimRow) {
     copy: !remote, // opened from the device, not yet checked against the server
     behind: false, // the server holds something newer than this copy
     waiting: false, // the last call did not reach the server
-    why: row?.why ?? "", // what keeps the queue here: conflict, invalid, refused
+    // What keeps the queue here: conflict, invalid, refused, or one of PARKED.
+    why: row?.why ?? "",
     sends: 0, // Sends the server accepted through this model
     onScreen: () => false,
     reload: () => {}, // mount the card again, to take another row
@@ -299,6 +391,9 @@ async function open(key, id, claimRow) {
     drop,
     reached,
     settled: () => written,
+    idle: () => flying,
+    row: () => ({ ...row, qid, key, id, title: model.title, draft, why: model.why, message_nonce: message }),
+    messageNonce,
     release,
   };
   // What the device opens this page from next time, with no connection.
@@ -324,13 +419,18 @@ async function open(key, id, claimRow) {
   function persist() {
     if (draft.pending.length)
       // What else the row holds is kept: it is not this queue's to drop.
-      written = mdQueuePut({ ...row, qid, key, id, title: model.title, draft, why: model.why }).then(stored);
+      written = mdQueuePut(model.row()).then(stored);
     else {
       forgetTabCopy();
       written = mdQueueDrop(qid);
     }
     written.then(changed);
     return written;
+  }
+  async function messageNonce() {
+    message ??= uuid();
+    await persist();
+    return message;
   }
   function status(text) {
     model.status = text;
@@ -351,6 +451,7 @@ async function open(key, id, claimRow) {
         ((item.files && last.files) || ("value" in item && "value" in last)))
       draft.pending.pop();
     draft.pending.push(item);
+    message = undefined; // new answers are a new message
     resume();
   }
   function resume() {
@@ -396,6 +497,7 @@ async function open(key, id, claimRow) {
   // The person gave up these answers.
   function drop() {
     draft.pending.length = 0;
+    model.why = "";
     return persist();
   }
   // The server answers again. What is queued goes out; with nothing queued the
@@ -435,7 +537,8 @@ async function open(key, id, claimRow) {
   }
   // Answers the flush under way, so a caller can wait for it.
   function flush() {
-    if (!busy && !model.conflict && !model.error && !model.invalid) flying = drain();
+    const held = GONE.has(model.why) || byHand.has(qid);
+    if (!busy && !held && !model.conflict && !model.error && !model.invalid) flying = drain();
     return flying;
   }
   // The queue stays, and its row says why.
@@ -544,6 +647,11 @@ async function open(key, id, claimRow) {
         status(model.memory ? (send ? QUEUED_UNKEPT : WAITING_UNKEPT) : send ? QUEUED : WAITING);
         return;
       }
+      if (PARKED_BY[error.code]) {
+        stays(PARKED_BY[error.code]);
+        status(PARKED[model.why]);
+        return;
+      }
       if (draft.pending[0]?.nonce && INVALID.has(error.code)) {
         model.invalid = true;
         stays("invalid");
@@ -573,7 +681,8 @@ async function open(key, id, claimRow) {
       },
     );
   }
-  if (draft.pending.length) flush();
+  if (GONE.has(model.why)) model.status = PARKED[model.why];
+  else if (draft.pending.length) flush();
   else model.status = model.copy ? `Saved copy r${draft.revision} · no connection` : "Saved r" + draft.revision;
   return model;
 }

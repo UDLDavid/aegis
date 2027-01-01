@@ -69,6 +69,12 @@
 - **A Send on a page that moved asks** (review of Tasks 3-4). `markdown.send` with no receipt and a revision or answer version that is not the current one answers `{"error": "conflict"}` and reserves nothing; before, it froze and delivered the old content. A retry of a Send that has a receipt is answered as before. This also holds with a connection: Send on a card that says "Published r2 · editing r1" asks. When the Send itself conflicted, Keep mine puts back the answers it stood on and sends; a Send that stood on none, or one queued behind a save of sources whose answers have since changed, needs Discard send and a new press. Any refused Send offers Discard send. For Task 6: help, DESIGN.md and the changelog say so.
 - **What waits is shown and not doubled** (same review). The status says a Send is queued, and a second press with nothing new to send is ignored, also when the first took an attachment with it. Cards with nothing queued read their page again on reconnect, and after a held queue goes out, in this tab or another (`BroadcastChannel` `aegis.md`). A stalled Send costs one socket, not one every ten seconds; if the next socket stalls on it too, it waits for the connection to close by itself.
 
+- **Reopening is not a snapshot** (Task 5). A reopened session reaches a tab as a `sessions` patch, and its transcript is not rebuilt. So `app.js` also calls `flushMarkdown` for a session that appears in a patch, a stage that failed with `archived` is remembered and drawn again, and a card mounting a queue marked `archived` tries it once. A card still live also shows the panel for a row the server has refused for good.
+- **Send as message holds its queue** (Task 5). While it is on its way the row is not drained, and is locked against other tabs; new answers drop the kept nonce, so a later press is a new message. It reopens when `session.send` answers `archived`, whatever the row's `why`, so a closed page in an archived session works too. Discard is told to the other tabs over `BroadcastChannel` `aegis.md`, or one that holds the row would write it back. `unsentPanel(row, {why, call, done})` takes the place of `{call, discard}`.
+- **Known limit: a Send that arrived, then archived.** The receipt is answered again for a closed page in an open session. If the reply was lost and the session was archived before the reconnect, the answers are shown as not sent, although the transcript has them, and Send as message would repeat them. Reopening the session answers the receipt and removes the row. Not fixed in part 1.
+- **Known limit: a missing page reads as a missing session.** `no_artifact` and `no_session` both become `missing`, whose panel says "the session no longer exists" and has no Send as message.
+- **Known limit: reads have no stall timer** (E-06). Only `markdown.state`, `markdown.save` and `markdown.send` drop a socket that stalls. A socket that goes silent during a flush's `markdown.read` holds that flush round until the socket closes.
+
 ### Task 1: The device store holds page copies and queues
 
 **Files:**
@@ -396,7 +402,7 @@ Expected: FAIL.
   - In `markdown-unsent.js`: `answersText(row) -> string` and `unsentPanel(row, { call, discard }) -> HTMLElement` with class `unsent`.
   - In `artifacts.js`: `unsentAnswers(card, id)`, which `entries.js` calls for a Markdown card that is not live.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 async def test_an_accepted_send_is_answered_after_the_page_closed(world):
@@ -433,16 +439,16 @@ def test_a_send_that_arrived_is_not_offered_again(server, page):
     # context; restore: no .unsent, no row, one message (Review Focus 5).
 ```
 
-- [ ] **Step 2: Run them and see them fail**
+- [x] **Step 2: Run them and see them fail**
 
 Run: `uv run pytest -q tests/test_artifact_revisions.py -k accepted_send && uv run pytest -q tests/test_artifact_offline_open_browser.py -k "offers or discard or offered_again"`
 Expected: FAIL; the server test with `not_live`.
 
-- [ ] **Step 3: Implement the server side**
+- [x] **Step 3: Implement the server side**
 
 In `markdown.send`, resolve with `reading=True`. If the page is not live, answer the stored receipt when that nonce was accepted for the same content, and raise `not_live` otherwise. Reuse `reserve`'s comparison, so a nonce that names other content is still `nonce_conflict`. Never reserve on a closed page.
 
-- [ ] **Step 4: Implement the client side**
+- [x] **Step 4: Implement the client side**
 
 - `flush()` maps `not_live` to `why: "closed"`, `archived` to `"archived"`, and `no_session` and `no_artifact` to `"missing"`. The row stays. Later rounds skip `closed` and `missing`, and try `archived` again, since the session may have been reopened.
 - `answersText(row)`: a first line `Unsent answers from "<title>" (<id>, revision <n>):`, the response as indented JSON in a `json` fence (the whole state when it has no `response`), then each of the three files that differs from the confirmed one, whole, in a fence named after it. A queued attachment adds `An attached file was not included.`
@@ -451,9 +457,9 @@ In `markdown.send`, resolve with `reading=True`. If the page is not live, answer
 - Where the panel goes: on a closed card, after the `.done` line. In an archived session the entry still says `live`, so `markdownStage` draws the panel in the stage, or today's message when nothing waits. For `missing` there is no card: the toast's action opens it with `choose()` from `dialog.js`, once per page load until it is discarded.
 - `changed()` redraws the panels of the cards on screen.
 
-- [ ] **Step 5: Run both files and `tests/test_artifact_history_browser.py`.** Expected: PASS.
+- [x] **Step 5: Run both files and `tests/test_artifact_history_browser.py`.** Expected: PASS.
 
-- [ ] **Step 6: Commit** `feat(artifacts): offer the answers a closed page could not take (#1312)`
+- [x] **Step 6: Commit** `feat(artifacts): offer the answers a closed page could not take (#1312)`
 
 ---
 

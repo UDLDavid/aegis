@@ -15,12 +15,20 @@ from .test_artifact_autosave_browser import (
     create,
     queued,
     replace,
+    tool,
     unqueued,
     until,
 )
 from .test_artifact_bridge_browser import FORM, PROGRAM, STYLE, form
 from .test_artifact_table_browser import table, verify_grid_delivery
-from .test_browser import browser, linked, page, server, wait_for_device_copy  # noqa: F401
+from .test_browser import (  # noqa: F401
+    browser,
+    close_session,
+    linked,
+    page,
+    server,
+    wait_for_device_copy,
+)
 from .test_markdown_conflicts_browser import Hold, publish
 
 pytestmark = [pytest.mark.browser, pytest.mark.slow]
@@ -1303,3 +1311,255 @@ def test_a_slow_send_drops_the_socket_only_once(server, page):  # noqa: F811
     expect(page.locator(STATUS)).to_have_text("Accepted")
     expect(sent(page, aid)).to_have_count(1)
     unqueued(page)
+
+
+PANEL = ".unsent"
+BUTTONS = ["Copy", "Send as message", "Discard"]
+
+
+def send_cut(net, pg):
+    """Answer "4" and press Send with the socket cut."""
+    net.cut()
+    form(pg).fill("4")
+    queued(pg, '"qty":4')
+    click(pg, "Send to Agent")
+    queued(pg, "nonce")
+
+
+def closed_with_unsent(browser, server, context, net):  # noqa: F811
+    """A page closed by the agent while this tab held a Send it could not
+    deliver, reconnected. Answers the tab, the other device and the id."""
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    other = elsewhere(browser, context, pg.url)
+    send_cut(net, pg)
+    tool(other, "close", 3, id=aid)
+    net.restore()
+    expect(pg.locator(".acard " + PANEL)).to_be_visible(timeout=BACK)
+    return pg, other, aid
+
+
+def message(pg):
+    return pg.locator(".row.user", has_text='"qty": 4')
+
+
+def test_a_closed_page_offers_its_unsent_answers(server, browser):  # noqa: F811
+    context = browser.new_context()
+    pg, other, aid = closed_with_unsent(browser, server, context, Net(context))
+    panel = pg.locator(".acard " + PANEL)
+    expect(panel).to_contain_text("Not sent: the page was closed")
+    expect(panel).to_contain_text('"qty": 4')
+    assert panel.get_by_role("button").all_inner_texts() == BUTTONS
+    panel.get_by_role("button", name="Send as message").click()
+    expect(message(pg)).to_have_count(1)
+    expect(panel).to_have_count(0)
+    unqueued(pg)
+    other.close()
+    context.close()
+
+
+def test_send_as_message_pressed_again_arrives_once(server, browser):  # noqa: F811
+    context = browser.new_context()
+    pg = context.new_page()
+    wire = LostReply(pg)
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    other = elsewhere(browser, context, pg.url)
+    wire.op = "markdown.state"
+    form(pg).fill("4")
+    until(pg, "async () => (await %s).mdQueueAll().then((r) => r.length === 1)" % STORE)
+    end = time.monotonic() + 8
+    while not wire.down:
+        assert time.monotonic() < end, "the answer never reached the server"
+        pg.wait_for_timeout(50)
+    tool(other, "close", 3, id=aid)
+    wire.down = False
+    panel = pg.locator(".acard " + PANEL)
+    expect(panel).to_be_visible(timeout=BACK)
+    wire.op = "session.send"  # it arrives, and the page does not hear it
+    panel.get_by_role("button", name="Send as message").click()
+    expect(panel).to_contain_text("offline")
+    (row,) = rows(pg)
+    assert row["message_nonce"]
+    wire.down = False
+    expect(pg.locator("#a2:not([data-offline])")).to_be_visible(timeout=BACK)
+    panel.get_by_role("button", name="Send as message").click()
+    expect(panel).to_have_count(0)
+    expect(message(pg)).to_have_count(1)
+    unqueued(pg)
+    other.close()
+    context.close()
+
+
+def test_an_archived_session_offers_its_unsent_answers(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    other = elsewhere(browser, context, pg.url)
+    net.cut()
+    form(pg).fill("4")
+    queued(pg, '"qty":4')
+    pg.close()
+    tab = fleet(context, server)
+    close_session(other)
+    net.restore()
+    toast = tab.locator(".toast", has_text=ASKS)
+    expect(toast).to_be_visible(timeout=BACK)
+    toast.get_by_role("button", name="Open").click()
+    expect(tab).to_have_url(re.compile(r"#read="))
+    panel = tab.locator(".acard " + PANEL)
+    expect(panel).to_contain_text("Not sent: the session is archived")
+    assert panel.get_by_role("button").all_inner_texts() == BUTTONS
+    panel.get_by_role("button", name="Send as message").click()
+    expect(message(tab)).to_have_count(1)
+    unqueued(tab)
+    (store,) = server.root.glob(f".aegis/state/markdown/*/{aid}.db")
+    with closing(sqlite3.connect(store)) as db:  # it went as a message only
+        assert db.execute("SELECT count(*) FROM interactions").fetchone() == (0,)
+    other.close()
+    context.close()
+
+
+def test_reopening_an_archived_session_sends_what_was_waiting(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    url = pg.url
+    other = elsewhere(browser, context, url)
+    send_cut(net, pg)
+    pg.close()
+    tab = fleet(context, server)
+    close_session(other)
+    net.restore()
+    expect(tab.locator(".toast", has_text=ASKS)).to_be_visible(timeout=BACK)
+    tab.goto(url.replace("#s=", "#read="))
+    expect(tab.locator(".acard " + PANEL)).to_contain_text("the session is archived")
+    tab.click("#reopen")
+    expect(sent(tab, aid)).to_have_count(1, timeout=BACK)
+    unqueued(tab)
+    expect(tab.locator(PANEL)).to_have_count(0)
+    assert last_answer(server, aid) == {"qty": 4}
+    other.close()
+    context.close()
+
+
+def test_discard_is_the_only_way_to_drop_them_by_hand(server, browser):  # noqa: F811
+    context = browser.new_context()
+    context.grant_permissions(["clipboard-read", "clipboard-write"])
+    pg, other, aid = closed_with_unsent(browser, server, context, Net(context))
+    panel = pg.locator(".acard " + PANEL)
+    panel.get_by_role("button", name="Copy").click()
+    want = pg.evaluate(
+        """async () => {
+      const u = await import('/static/js/markdown-unsent.js');
+      return u.answersText((await (await %s).mdQueueAll())[0]);
+    }"""
+        % STORE
+    )
+    assert want.startswith(f'Unsent answers from "Report" ({aid}, revision 1):')
+    assert '```json\n{\n  "qty": 4\n}\n```' in want
+    until(pg, "async want => (await navigator.clipboard.readText()) === want", want)
+    assert len(rows(pg)) == 1
+    pg.reload()
+    expect(panel).to_contain_text('"qty": 4')
+    # Another tab discards: this one stops offering them too.
+    tab = context.new_page()
+    tab.goto(pg.url)
+    tab.locator(".acard " + PANEL).get_by_role("button", name="Discard").click()
+    expect(tab.locator(PANEL)).to_have_count(0)
+    expect(panel).to_have_count(0)
+    assert rows(pg) == []
+    pg.reload()
+    expect(pg.locator(".acard .done")).to_be_visible()
+    expect(panel).to_have_count(0)
+    other.close()
+    context.close()
+
+
+def test_answers_with_no_session_left_open_in_a_dialog(server, page):  # noqa: F811
+    home(page, server)
+    page.evaluate(
+        """async () => (await %s).mdQueuePut({ qid: 'q1', key: 'gone', id: 'art-1', title: 'Report',
+      why: '', draft: { version: 1, revision: 1, state: { response: { qty: 5 } }, files: {},
+        confirmed: { files: {} }, pending: [{ value: { response: { qty: 5 } } }] } })"""
+        % STORE
+    )
+    toast = page.locator(".toast", has_text=ASKS)
+    page.reload()
+    expect(toast).to_be_visible(timeout=BACK)
+    assert [r["why"] for r in rows(page)] == ["missing"]
+    assert page.evaluate(FLUSH) == {"sent": [], "asks": []}  # once is enough
+    page.reload()  # and again at each start, while they are there
+    toast.get_by_role("button", name="Open").click()
+    panel = page.locator("#chooser " + PANEL)
+    expect(panel).to_contain_text("Not sent: the session no longer exists")
+    expect(panel).to_contain_text('"qty": 5')
+    assert panel.get_by_role("button").all_inner_texts() == ["Copy", "Discard"]
+    panel.get_by_role("button", name="Discard").click()
+    expect(page.locator("#chooser")).to_be_hidden()
+    assert rows(page) == []
+
+
+def test_a_send_that_arrived_is_not_offered_again(server, browser):  # noqa: F811
+    context = browser.new_context()
+    pg = context.new_page()
+    wire = LostReply(pg)
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    other = elsewhere(browser, context, pg.url)
+    form(pg).fill("4")
+    unqueued(pg)
+    wire.op = "markdown.send"
+    click(pg, "Send to Agent")
+    expect(sent(other, aid)).to_have_count(1)
+    tool(other, "close", 4, id=aid)
+    wire.down = False
+    expect(pg.locator(".acard .done")).to_be_visible(timeout=BACK)
+    unqueued(pg)
+    expect(pg.locator(PANEL)).to_have_count(0)
+    expect(sent(pg, aid)).to_have_count(1)
+    other.close()
+    context.close()
+
+
+def test_a_device_that_cannot_store_still_offers_them(server, browser):  # noqa: F811
+    context = browser.new_context()
+    context.add_init_script(NO_STORE)
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    other = elsewhere(browser, context, pg.url)
+    net.cut()
+    form(pg).fill("4")
+    click(pg, "Send to Agent")
+    expect(pg.locator(STATUS)).to_have_text("Send queued · goes out when the connection is back")
+    tool(other, "close", 3, id=aid)
+    net.restore()
+    expect(pg.locator(".acard " + PANEL)).to_contain_text('"qty": 4', timeout=BACK)
+    other.close()
+    context.close()
+
+
+def test_new_answers_are_a_new_message(server, browser):  # noqa: F811
+    # A nonce kept for "Send as message" must not outlive the answers it named:
+    # the server would take the next one for a repeat and swallow it.
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    create(pg, server, FORM, STYLE, PROGRAM)
+    net.cut()
+    form(pg).fill("4")
+    queued(pg, '"qty":4')
+    pg.evaluate(
+        """async () => {
+      const s = await %s;
+      const [row] = await s.mdQueueAll();
+      await s.mdQueuePut({ ...row, message_nonce: 'kept-nonce' });
+    }"""
+        % STORE
+    )
+    pg.reload()
+    form(pg).fill("5")
+    queued(pg, '"qty":5')
+    assert [row.get("message_nonce") for row in rows(pg)] == [None]
+    context.close()

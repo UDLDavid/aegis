@@ -1,4 +1,4 @@
-import { markdownStage, savedDocument } from "./artifacts.js";
+import { markdownStage, savedDocument, unsentAnswers } from "./artifacts.js";
 // One renderer per entry kind: render(entry) -> Node.
 //
 // Every fact in an entry (glyph, title, summary, status, what collapses) was
@@ -2335,6 +2335,7 @@ const RENDERERS = {
     else {
       const what = det.label || (e.status === "closed" ? t("entries.artifact.closed") : t("entries.artifact.answered"));
       card.append(el("div", "done", `${what} · ${hhmm(det.ended_ts)}`));
+      if (det.markdown) unsentAnswers(card, e.id);
     }
     body.append(card);
     return row(e, "artifact", body);

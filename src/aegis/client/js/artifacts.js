@@ -25,7 +25,10 @@
 import { canvasOf, setupCanvas } from "./canvas-doc.js";
 import { stageFile } from "./attach.js";
 import { pageStateAll, pageStateDrop, pageStatePut } from "./devicestore.js";
-import { UNREACHED, flushQueues, setupQueues } from "./markdown-queue.js";
+import { PARKED, UNREACHED, flushQueues, setupQueues, unsentFor } from "./markdown-queue.js";
+import { unsentPanel } from "./markdown-unsent.js";
+import { cancelAsk, choose } from "./dialog.js";
+import { markNeedsNet } from "./net.js";
 import { icon } from "./glyphs.js";
 
 const VARS = ["--bg", "--ink", "--accent", "--accent-soft", "--on-accent", "--surface", "--raised",
@@ -130,7 +133,7 @@ export function setup(opts) {
   waitOnline = opts.waitOnline ?? waitOnline;
   local = opts.local ?? local;
   call = opts.call; // (op, params, key) -> Promise; key names the session
-  setupQueues({ call: queueCall });
+  setupQueues({ call: queueCall, changed: redrawUnsent });
   entryOf = opts.entry;
   keyNow = opts.key;
   setupCanvas(call, keyNow, waitOnline, opts.confirmVersion);
@@ -475,7 +478,8 @@ function showRefused(frame, refused) {
 // entries.js asks, through a DOM event, for a state push on a frame it kept.
 document.addEventListener("aegis:state", (ev) => notify(ev.target, "aegis/state", { state: ev.detail }));
 
-// Markdown cards that could not open: no connection, and no copy here.
+// Markdown cards that could not open: no connection and no copy here, or an
+// archived session.
 const stranded = new Map(); // stage -> {id, key}
 
 export function markdownStage(stage, id, key = keyNow()) {
@@ -484,8 +488,78 @@ export function markdownStage(stage, id, key = keyNow()) {
       file => stageFile((op, params) => call(op, params, key), waitOnline, file, file.name)))
     .catch(error => {
       stage.textContent = error.message;
-      if (UNREACHED.has(error.code)) stranded.set(stage, { id, key });
+      if (UNREACHED.has(error.code) || error.code === "archived") stranded.set(stage, { id, key });
+      // The card still says live: its session was archived under it.
+      if (error.code === "archived") {
+        stage.replaceChildren();
+        unsentAnswers(stage, id, key, { reason: "archived", none: error.message });
+      }
     });
+}
+
+// The places on screen that list a page's unsent answers, redrawn as the queues
+// change.
+const lists = new Set(); // WeakRef of each
+
+// Put into `card` the answers of page `id` that it cannot take. `reason` says
+// which of the page's rows to list: "closed" (an ended card) every row that is
+// stuck, "archived" every row, "missing" those, null (a card still live) the
+// ones the queue parked. `none` is the text shown when nothing waits.
+export function unsentAnswers(card, id, key = keyNow(), { reason = "closed", none = "", done } = {}) {
+  const list = document.createElement("div");
+  list.unsent = { id, key, reason, none, done };
+  card.append(list);
+  lists.add(new WeakRef(list));
+  drawUnsent(list);
+}
+
+function redrawUnsent() {
+  for (const ref of lists) {
+    const list = ref.deref();
+    if (list) drawUnsent(list);
+    else lists.delete(ref);
+  }
+}
+
+async function drawUnsent(list) {
+  const { id, key, reason, none, done } = list.unsent;
+  const turn = (list.turn = (list.turn ?? 0) + 1);
+  const listed = {
+    closed: (row) => row.why,
+    archived: () => true,
+    missing: (row) => row.why === "missing",
+  }[reason] ?? ((row) => Object.hasOwn(PARKED, row.why));
+  const rows = (await unsentFor(key, id)).filter(listed);
+  if (list.turn !== turn) return; // a newer draw is under way
+  const before = [...list.children];
+  const panels = rows.map((row) => {
+    const why = reason ?? row.why;
+    // A panel whose answers are the same stays, with what it last said.
+    const shows = JSON.stringify([row.qid, why, row.draft]);
+    const kept = before.find((panel) => panel.shows === shows);
+    if (kept) return kept;
+    const panel = unsentPanel(row, {
+      why,
+      call: (k, op, params) => call(op, params, k),
+      done: (how) => {
+        done?.(how);
+        if (how === "sent" && why === "archived") go(`#s=${key}`); // it is open again
+      },
+    });
+    panel.shows = shows;
+    return panel;
+  });
+  if (panels.length !== before.length || panels.some((panel, i) => panel !== before[i]))
+    list.replaceChildren(...panels);
+  if (!panels.length) list.textContent = none;
+  markNeedsNet(list);
+}
+
+// A page whose session is gone has no card: its answers open in a dialog.
+function showMissing(key, id) {
+  const body = document.createElement("div");
+  unsentAnswers(body, id, key, { reason: "missing", done: (how) => how === "discarded" && cancelAsk() });
+  choose("Answers that could not be sent", body, [{ label: "Close", value: "close" }]);
 }
 
 // As flushPages, for Markdown pages: the sessions `own` accepts are reachable,
@@ -500,11 +574,17 @@ export async function flushMarkdown(own = () => true) {
   }
   const { sent, asks } = await flushQueues(own);
   for (const { title } of sent) toast(`Sent: ${title}`, { kind: "info" });
-  for (const { title, key } of asks)
+  for (const { title, key, id, why } of asks)
     toast(`${title} needs you: its answers were not sent`, {
       kind: "info",
       ms: Infinity,
-      action: { label: "Open", run: () => go(`#s=${key}`) },
+      action: {
+        label: "Open",
+        run: () => {
+          if (why === "missing") showMissing(key, id);
+          else go(why === "archived" ? `#read=${key}` : `#s=${key}`);
+        },
+      },
     });
 }
 
