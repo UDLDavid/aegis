@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 from . import artifacts, dictation, files, tables, markdown_artifacts as md
+from . import artifact_assets as assets
 from . import canvas as document
 from .canvas_ops import apply_edit, document_path, register_canvas_ops
 from . import attachments as att
@@ -267,6 +268,31 @@ def register_artifact_ops(app: App) -> None:
                 )
         return {"id": a.id, "url": url, "started": started, "watching": watching > 0}
 
+    async def publish_markdown(s, a, base: int):
+        """Publish the draft with the files it names. They are checked and
+        copied first, off the loop, and removed again unless it is recorded."""
+        draft, status = md.read_draft(s, a), a.status
+        prepared = await asyncio.to_thread(
+            assets.prepare, s, a, draft["md"], draft["js"]
+        )
+        published = False
+        try:
+            # The page or its session may have ended while the files were copied.
+            if a.status != status or s.archived:
+                raise OpError("not_live", f"{a.id} was closed while it was published")
+            out = md.publish(s, a, base, draft=draft, assets=prepared.rows)
+            published = "error" not in out
+        finally:
+            if not published:
+                await asyncio.to_thread(assets.discard, s.state_root, prepared)
+        if published and (prepared.rows or prepared.unused):
+            out["assets"] = dict(
+                count=len(prepared.rows),
+                bytes=sum(row["size"] for row in prepared.rows),
+                unused=prepared.unused,
+            )
+        return out
+
     # -- agents ------------------------------------------------------------------
     @r.op("artifact.create", ArtifactCreate, agent=True)
     async def create(p: ArtifactCreate, caller):
@@ -280,7 +306,10 @@ def register_artifact_ops(app: App) -> None:
             _sized(p.state, "state")
         a = s.artifacts.create(p.title, p.caption, p.state, write=False)
         a.markdown = True
-        return md.draft(s, a)
+        draft = md.draft(s, a)
+        media = assets.folder(s, a)
+        media.mkdir(exist_ok=True)
+        return draft | dict(assets=str(media))
 
     @r.op("table.send", TableSend, agent=True)
     async def table_send(p: TableSend, caller):
@@ -357,7 +386,7 @@ def register_artifact_ops(app: App) -> None:
                     "bad_params",
                     "Upgrade your client. Edit artifact.md and publish with revision=0. The draft is unchanged.",
                 )
-            out = md.publish(s, a, p.revision)
+            out = await publish_markdown(s, a, p.revision)
         else:
             out = await land(s, a, a.caption, p.markdown)
         if p.dock is not None:
@@ -380,7 +409,7 @@ def register_artifact_ops(app: App) -> None:
             a = s.artifacts.get(p.id)
             if a.markdown:
                 with md.database(md.path_for(s, a)) as db:
-                    return md.snapshot(db, a, p.revision)
+                    return md.with_assets(s, db, md.snapshot(db, a, p.revision))
             out = s.artifacts.read(p.id)
             if s.artifacts.get(p.id).canvas_version:
                 doc = document.load(document_path(app, s, p.id))
@@ -407,7 +436,7 @@ def register_artifact_ops(app: App) -> None:
                     "bad_params",
                     "Upgrade your client. Publish the three Markdown files with id and revision",
                 )
-            return md.publish(s, a, p.revision)
+            return await publish_markdown(s, a, p.revision)
         if p.edit is not None:
             if (
                 p.revision is None

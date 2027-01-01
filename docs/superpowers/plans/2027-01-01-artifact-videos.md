@@ -17,6 +17,7 @@
 - A new version does not duplicate what did not change. Changing a clip's content requires a new name.
 - A clip counts only if it arrives whole and its SHA-256 matches. Each one plays as soon as it arrives.
 - The frame's policy gains `media-src blob:` and `img-src blob:` and nothing else. It keeps its opaque origin and has no network access.
+- A clip can be played full screen (the person's decision, 2027-01-01). The frame element gains `allow="fullscreen"`; its `sandbox` stays `allow-scripts` and the policy is as above.
 - Clips are deleted when the server accepts a Send and nothing is pending; when the page is closed or the session archived; after 7 days without opening the page; and, over 300 MB in all, those of the page used longest ago. Deleted clips are not downloaded again until the person asks.
 - Unsent answers are never deleted by any of this. A rejected browser token removes the clips and keeps the answers.
 - The card always says how much space the page takes. If the device cannot store, the card says so and the page works with a connection.
@@ -51,7 +52,7 @@ The frame under test was built as `artifact-runtime.js` builds it: `srcdoc`, `sa
 | A clip deleted while a page holds it | It goes on playing; its space is freed once no page holds it |
 | 500 players loaded at once | Renderer at 1,044 MB. Loaded only near the screen: 546 MB |
 | Three default `fetch` calls for one file | One reaches the server: the browser keeps a second copy of its own. `cache: "no-store"` keeps none |
-| `document.fullscreenEnabled` in the frame | `false` |
+| `document.fullscreenEnabled` in the frame | `false`; `true`, and `requestFullscreen()` succeeds with the origin still `null`, with `allow="fullscreen"` or `allowfullscreen` on the iframe |
 | `compatible()` on both real pages, one `<video data-asset>` added inside a card | `False` on both: the answers would be reset |
 
 Not measured: Chrome on Android itself (decoding, storage quota, eviction). Task 7's phone test covers it.
@@ -79,6 +80,7 @@ Facts read from the server's state, without changing it:
 - **"Half-done downloads" need no cleanup on the device.** A clip is written only once it is whole. What is removed at start is clips no page claims.
 - **The seven days count from `used_at`, not from the page copy's `opened_at`.** `opened_at` is not written when a page opens offline, and is written when a queue goes out with nobody looking.
 - **The server keeps a page's replaced files until the page closes.** The 200 MB limit is per version, so a page whose clips are changed often can hold more on the server.
+- **Clips play full screen.** The spec gives the frame only the two `blob:` sources. The person asked for full screen too (2027-01-01), so the iframe element also gains `allow="fullscreen"`. Neither the sandbox nor the policy changes for it.
 - **Archiving deletes the server's copy for good.** Reopening the session brings the page back without its clips. The card says so and the agent has to publish them again. A handoff archives the old session by itself, so it deletes them too.
 
 ## File Structure
@@ -117,7 +119,7 @@ Facts read from the server's state, without changing it:
 - Produces on the wire: `markdown.read` and `artifact_read` carry `assets: [{name, size, sha256, type, url}]`, in the page's order. `url` is `files.url(...)`, or `null` when the server no longer has the file. The key is absent when the page has no files, so today's exact comparisons still hold.
 - `artifact_create` also answers `assets`, the folder's absolute path. `artifact_send` and `artifact_update` also answer `assets: {count, bytes, unused}` when there are any.
 
-- [ ] **Step 1: Make the fixture**
+- [x] **Step 1: Make the fixture**
 
 ```bash
 ffmpeg -f lavfi -i testsrc=size=160x120:rate=10:duration=1 -c:v libx264 -pix_fmt yuv420p -movflags +faststart tests/fixtures/clip.mp4
@@ -125,7 +127,7 @@ ffmpeg -f lavfi -i testsrc=size=160x120:rate=10:duration=1 -c:v libx264 -pix_fmt
 
 `clip(n, size=0) -> bytes` in `tests/test_artifact_assets.py` returns it followed by an MP4 `free` box holding `n` and `size` zero bytes: different contents and sizes that all play (measured).
 
-- [ ] **Step 2: Write the failing tests**
+- [x] **Step 2: Write the failing tests**
 
 They use `world`, `turn`, `mcp` and `ok` as `tests/test_artifact_revisions.py` does.
 
@@ -169,12 +171,12 @@ def test_adding_a_clip_keeps_the_answers():
     # its own block, and removed again; False when a <input> is added with it.
 ```
 
-- [ ] **Step 3: Run them and see them fail**
+- [x] **Step 3: Run them and see them fail**
 
 Run: `uv run pytest -q tests/test_artifact_assets.py`
 Expected: FAIL.
 
-- [ ] **Step 4: Implement**
+- [x] **Step 4: Implement**
 
 - **Which files:** every `data-asset` of a `video`, `audio` or `img` element in the Markdown, in document order, parsed as `compatible()` parses it, so a fenced example does not count. Then the files in the folder whose name appears in `artifact.js`. The rest of the folder is `unused` and is not published.
 - **Names:** one path component, not starting with a dot, at most 120 characters.
@@ -185,9 +187,9 @@ Expected: FAIL.
 - A person's save calls `inherit` and never checks names: nothing about a file may block an edit.
 - `compatible()` drops elements with `data-asset`, wherever they are, and keeps the text after them.
 
-- [ ] **Step 5: Run them and see them pass**, with `tests/test_artifact_revisions.py`, `tests/test_artifacts_e2e.py` and `tests/test_artifact_bridge_browser.py -k stable_fields`.
+- [x] **Step 5: Run them and see them pass**, with `tests/test_artifact_revisions.py`, `tests/test_artifacts_e2e.py` and `tests/test_artifact_bridge_browser.py -k stable_fields`.
 
-- [ ] **Step 6: Commit** `feat(artifacts): publish video, audio and image files with a page (#1312)`
+- [x] **Step 6: Commit** `feat(artifacts): publish video, audio and image files with a page (#1312)`
 
 ---
 
@@ -285,6 +287,7 @@ def test_a_full_device_answers_refused(server, page):
   - `openMedia(key, id, title, assets) -> Media|null`: null without files. One per page and tab, shared by card, viewer and pane
   - `Media`: `status: {state, done, total, bytes, of, held, failed: [name]}` with `state` one of `loading`, `waiting`, `ready`, `deleted`, `missing`, `unkept`; `why`; `take(name) -> Promise<Blob|null>` (moves the clip to the front of the queue and resolves when it arrives; null for a name the page does not list or the server no longer has); `listen(fn) -> stop`; `again()`; `remove()`
 - `Model.assets`: the list of the page as last read. `keepCopy` stores it, so the page copy has it offline.
+- The frame element of `interactive()` (`artifact-runtime.js`) gains `allow="fullscreen"`, set before `srcdoc`. `sandbox` stays `allow-scripts`, with no `allow-same-origin`.
 - Frame protocol: frame to host `{capability, action: "asset", name}` and `{capability, action: "asset-error", name}`; host to frame `{action: "asset", name, blob}`, with `blob` null when there is none.
 
 - [ ] **Step 1: Write the failing tests**
@@ -320,6 +323,13 @@ def test_the_frame_still_has_no_network(server, page):
     # In the frame, fetch(), an <img> and a <video> with this server's http address
     # all fail; the CSP meta holds exactly the two new sources.
 
+def test_a_clip_plays_full_screen(server, page):
+    # In the frame, a click on a button the page's script made calls
+    # requestFullscreen() on the clip (it needs a user gesture): it resolves,
+    # document.fullscreenElement is the video, it plays, and exitFullscreen() returns.
+    # self.origin is still "null"; the iframe's sandbox is exactly "allow-scripts"
+    # and its allow is "fullscreen".
+
 def test_a_linked_servers_clips_come_through_it(linked, browser):
     # A page on beta seen from alpha: its requests start with /via/beta/files/.
 ```
@@ -329,6 +339,7 @@ def test_a_linked_servers_clips_come_through_it(linked, browser):
 - [ ] **Step 3: Implement**
 
 - **Policy:** `img-src data: blob:; media-src blob:`.
+- **Full screen:** `frame.allow = "fullscreen"` in `interactive()`, before `srcdoc` is set (the permission is read when the frame loads). The native controls of `<video controls>` then show their full-screen button; the page writes nothing for it. Redrawing the media line must not move or rebuild the frame, which would end full screen.
 - **In the frame** (`bootstrap` stays self-contained; it is serialized): an `IntersectionObserver` with `rootMargin: "200% 0px"` asks once for each `video`, `audio` or `img` with `data-asset`; a `MutationObserver` adds the ones the script creates. On a blob, set `src` to `URL.createObjectURL(blob)`. `data-asset-state` is `waiting`, `ready` or `missing`, and a style placed before the author's gives the first and last a dashed outline and a minimum height of 48 px. Never detach: 500 elements loaded near the screen only are within what was measured.
 - **Download:** wait for the page copy to be stored, then `mdMediaOpen`, then three lanes in the page's order with `fetch(base + url, { cache: "no-store" })`. Read the body by chunks for the progress, check size and SHA-256, then `mdClipPut`.
 - **One tab downloads:** hold the Web Lock `aegis.media.<page>`; announce each stored clip on `BroadcastChannel` `aegis.media`, and list what is stored again after taking the lock.
@@ -487,7 +498,7 @@ def test_no_cleanup_touches_an_answer(server, browser):
 - [ ] **Step 1: Write what changed**
 
 - **Agents:** put files in the folder `assets` names, write `<video data-asset="clip01.mp4" controls playsinline>`, then publish; the limits; a new name for new content; H.264 with AAC in MP4 plays everywhere; adding clips keeps the answers if `artifact.js` and the fields stay the same and no wrapper is added; a page published before this is updated by making `assets/` beside its `artifact.md`.
-- **People:** the media line, when clips are deleted, and that a Send deletes them, so send when finished.
+- **People:** that a clip plays full screen from its own controls, the media line, when clips are deleted, and that a Send deletes them, so send when finished.
 - **Spec:** status "implemented", the departures above, and its English translation for the PR.
 
 - [ ] **Step 2: Add the live case** `test_real_claude_publishes_a_clip` to `tests/test_live.py`: asked for a page that shows a given MP4, the real agent publishes one whose `markdown.read` lists it. Run it alone with `-k`.
@@ -510,7 +521,6 @@ Expected: all pass.
 
 ## Left out on purpose
 
-- **Full screen for a clip.** The frame does not allow it today, and the spec limits what the frame gains. It is one attribute (`allow="fullscreen"`) if the person wants it.
 - **Resuming inside a clip.** A cut clip starts again; the spec resumes per clip.
 - **Converting videos**, a poster while a clip downloads, and a setting for mobile data.
 - **Sending parked answers from a handed-off session.** "Send as message" calls `session.reopen`, which refuses it. It is a gap of part 1 and deserves its own issue.
