@@ -205,6 +205,54 @@ async def test_an_accepted_send_is_answered_after_the_page_closed(world):  # noq
         assert err.value.code == code
 
 
+async def test_an_accepted_send_is_answered_after_the_session_was_archived(world):  # noqa: F811
+    # The reply was lost and the session was archived before the browser asked
+    # again: it must hear that the Send arrived, and nothing else may happen.
+    from uuid import uuid4
+    from aegis.ops import OpError
+
+    a = await world.spawn()
+    draft = ok(await turn(a, mcp("artifact_create", title="Test", format="markdown")))
+    aid = draft["id"]
+    ok(await turn(a, mcp("artifact_send", id=aid, revision=0)))
+
+    def send(nonce, log_id=a.log_id, **changes):
+        params = dict(
+            log_id=log_id,
+            artifact_id=aid,
+            revision=1,
+            version=0,
+            nonce=nonce,
+            attachments=[],
+        )
+        return world.app.registry.call(
+            "markdown.send", params | changes, Caller("user")
+        )
+
+    done = str(uuid4())
+    receipt = await send(done)
+    await world.app.registry.call(
+        "session.close", dict(log_id=a.log_id), Caller("user")
+    )
+    store = world.app.roots.state_root / "markdown" / a.log_id / "receipts.db"
+    before = store.read_bytes()
+    assert await send(done) == receipt and receipt["accepted"] is True
+    for nonce, changes in ((str(uuid4()), {}), (done, dict(version=1))):
+        with pytest.raises(OpError) as err:
+            await send(nonce, **changes)
+        assert err.value.code == "archived"
+    assert store.read_bytes() == before  # nothing reserved
+    # A session that never sent has no receipts, and asking makes none.
+    b = await world.spawn()
+    await world.app.registry.call(
+        "session.close", dict(log_id=b.log_id), Caller("user")
+    )
+    with pytest.raises(OpError) as err:
+        await send(done, log_id=b.log_id)
+    assert err.value.code == "archived"
+    assert not (world.app.roots.state_root / "markdown" / b.log_id).exists()
+
+
 @pytest.mark.parametrize(
     "html", ["<input>", "<div><input></div>", "<label>Qty<input></label>"]
 )

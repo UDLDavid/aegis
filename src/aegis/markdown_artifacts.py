@@ -397,6 +397,20 @@ def delivered(session, p):
     return receipt if receipt and receipt["accepted"] else None
 
 
+def archived_receipt(state_root, p):
+    """The accepted receipt of this Send in an archived session, or None. It
+    only reads: a session that never sent gets no file."""
+    path = state_root / "markdown" / p.log_id / "receipts.db"
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path)) as store:
+        try:
+            receipt = receipt_for(store, p)
+        except OpError:  # the nonce names other content: nothing to answer
+            return None
+    return receipt if receipt and receipt["accepted"] else None
+
+
 def reserve(session, a, p):
     # The ordinary message lane scopes nonces to the session, not the card.
     with receipts(session) as store:
@@ -469,6 +483,14 @@ def register(app):
 
     @app.registry.op("markdown.send", Send, names=(("log_id", "session"),))
     async def send(p: Send, caller):
+        if p.log_id in app.sessions.archived:
+            # A Send whose reply was lost, asked again after the archive, still
+            # hears that it arrived. Nothing is reserved or delivered there;
+            # without a receipt, resolve() refuses it as `archived`.
+            if receipt := await asyncio.to_thread(
+                archived_receipt, app.roots.state_root, p
+            ):
+                return receipt
         session, a = resolve(app, p, reading=True)
         if a.status != "live":
             # A Send whose reply was lost, asked again after the page closed,
