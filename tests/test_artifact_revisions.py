@@ -132,6 +132,41 @@ async def test_receipt_rejects_different_content(world, monkeypatch):  # noqa: F
         assert err.value.code == "nonce_conflict"
 
 
+async def test_a_send_on_answers_that_moved_is_a_conflict(world):  # noqa: F811
+    from uuid import uuid4
+
+    a = await world.spawn()
+    draft = ok(await turn(a, mcp("artifact_create", title="Test", format="markdown")))
+    aid = draft["id"]
+    ok(await turn(a, mcp("artifact_send", id=aid, revision=0)))
+    ref = dict(log_id=a.log_id, artifact_id=aid)
+
+    def call(op, **params):
+        return world.app.registry.call(op, dict(**ref, **params), Caller("user"))
+
+    def send(nonce, revision, version):
+        return call(
+            "markdown.send",
+            nonce=nonce,
+            revision=revision,
+            version=version,
+            attachments=[],
+        )
+
+    first, late = str(uuid4()), str(uuid4())
+    receipt = await send(first, 1, 0)
+    assert receipt["accepted"]
+    await call("markdown.state", revision=1, version=0, value=dict(n=1))
+    # Another device answered: what this one holds is not delivered unasked.
+    assert await send(late, 1, 0) == dict(error="conflict")
+    # A retry of a Send already accepted still hears its receipt.
+    assert await send(first, 1, 0) == receipt
+    await call("markdown.save", revision=1, version=1, md="# Two", css="", js="")
+    assert await send(late, 1, 1) == dict(error="conflict")
+    # The refusal reserved nothing: the person may send the same request again.
+    assert (await send(late, 2, 2))["accepted"]
+
+
 @pytest.mark.parametrize(
     "html", ["<input>", "<div><input></div>", "<label>Qty<input></label>"]
 )

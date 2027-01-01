@@ -400,6 +400,16 @@ def reserve(session, a, p):
             (a.id,),
         ).fetchone()
         with database(path_for(session, a)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            # The page or its answers moved since the person pressed Send: they
+            # choose, as for a save. Nothing is reserved, and a retry of a Send
+            # that has a receipt was answered above.
+            latest = snapshot(db, a)["revision"]
+            if (p.revision, p.version) != (
+                latest,
+                current_interaction(db, a)["version"],
+            ):
+                return dict(error="conflict")
             receipt = freeze(db, a, p, json.loads(previous[0]) if previous else None)
         store.execute(
             "INSERT INTO sends VALUES(?,?,?,?,0)",
@@ -451,7 +461,7 @@ def register(app):
     async def send(p: Send, caller):
         session, a = resolve(app, p)
         receipt = await asyncio.to_thread(reserve, session, a, p)
-        if receipt["accepted"]:
+        if receipt.get("error") or receipt["accepted"]:
             return receipt
 
         async def deliver():

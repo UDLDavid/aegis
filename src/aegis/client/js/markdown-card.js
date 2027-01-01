@@ -193,7 +193,8 @@ export async function mountMarkdown(stage, key, id, upload) {
       status.textContent = "Published r"+revision+" · editing r"+draft.revision;
     if (newer() && !model.conflict && !draft.pending.length && !model.uploading && !model.attachment)
       notice.append(button("Load published", refresh));
-    if (model.invalid) notice.append(button("Discard send", model.cancel));
+    if (model.invalid || (model.error && draft.pending[0]?.nonce))
+      notice.append(button("Discard send", model.cancel));
     if (model.error) notice.append(button("Retry", () => {
       model.error = null;
       model.flush();

@@ -105,13 +105,20 @@ let waitOnline = async () => {};
 let local = () => true; // the key's session is on this server, not a linked one
 // A socket that stalls without closing answers nothing and keeps a queue
 // waiting on it: drop it, so the queue goes out again. The size term lets a
-// slow link that is still moving a page finish.
+// slow link that is still moving a page finish. A Send may also just take long,
+// while its session starts again: it costs one socket, not one every 10 s.
+const dropped = new Set(); // nonces of Sends a socket was already dropped for
 const WRITES = new Set(["markdown.state", "markdown.save", "markdown.send"]);
 const STALL_MS = 10000;
 function queueCall(key, op, params) {
   const reply = call(op, params, key);
   if (!WRITES.has(op)) return reply;
-  const late = setTimeout(() => drop(), STALL_MS + JSON.stringify(params).length / 4);
+  const { nonce } = params;
+  if (dropped.has(nonce)) return reply;
+  const late = setTimeout(() => {
+    if (nonce) dropped.add(nonce);
+    drop();
+  }, STALL_MS + JSON.stringify(params).length / 4);
   return reply.finally(() => clearTimeout(late));
 }
 
