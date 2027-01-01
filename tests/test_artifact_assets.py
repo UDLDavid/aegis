@@ -270,6 +270,29 @@ def test_a_clip_does_not_hide_a_changed_field(md):
     assert not compatible(old, new) and not compatible(new, old)
 
 
+QUESTION = '<label><input type="radio" name="q1" value="yes"> {}</label>\n'
+
+
+@pytest.mark.parametrize("tag", ["video", "audio"])
+def test_a_clip_left_unclosed_does_not_hide_the_question(tag):
+    """HTML5 ignores the slash in ``<video />``: what follows is inside it."""
+    clip_ = f'<{tag} data-asset="a.mp4" />\n\n'
+    old = dict(md=clip_ + QUESTION.format("Keep it?"), css="", js="")
+    new = old | dict(md=clip_ + QUESTION.format("Delete it?"))
+    assert not compatible(old, new) and not compatible(new, old)
+    # Adding or removing it still changes no answer.
+    bare = old | dict(md=QUESTION.format("Keep it?"))
+    assert compatible(old, bare) and compatible(bare, old)
+
+
+def test_the_sources_of_a_clip_go_with_it():
+    sources = '<source src="x" type="video/mp4"><track src="y">'
+    clip_ = f'<video data-asset="a.mp4">{sources}</video>\n'
+    assert compatible(
+        dict(md=CARD, css="", js=""), dict(md=CARD + "\n" + clip_, css="", js="")
+    )
+
+
 @pytest.mark.parametrize("html", [CARD, with_clip("", "\n"), CARD.strip() + "\n"])
 def test_text_around_a_card_stays_free_on_a_page_with_clips(html):
     old = dict(md=html + VIDEO.format("a.mp4") + "\nFirst words.\n", css="", js="")

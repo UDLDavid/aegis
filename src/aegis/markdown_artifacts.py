@@ -105,12 +105,24 @@ def interaction(db):
     return dict(version=row[0], state=json.loads(row[1]), review=bool(row[2]))
 
 
+def join(node, previous, text):
+    """Add text after ``previous``, a child of ``node``; at the start when None."""
+    if previous is None:
+        node.text = (node.text or "") + (text or "")
+    else:
+        previous.tail = (previous.tail or "") + (text or "")
+
+
 def without_assets(node):
-    """Take out every element with ``data-asset``, keeping the text after it:
-    adding or removing a clip changes no answer. True when any was taken."""
+    """Take out every clip and image with ``data-asset``, keeping what follows
+    it: adding or removing one changes no answer. True when any was taken.
+
+    HTML5 ignores the slash in ``<video />``, so an element left unclosed holds
+    the rest of the page: all but its sources and tracks stays in its place."""
     taken, previous = False, None
     for child in list(node):
         inside = without_assets(child)
+        clip = child.tag in ("video", "audio", "img") and "data-asset" in child.attrib
         # The paragraph Markdown wraps a clip in goes with it.
         emptied = (
             inside
@@ -120,14 +132,20 @@ def without_assets(node):
             and not (child.text or "").strip()
         )
         taken = taken or inside
-        if "data-asset" not in child.attrib and not emptied:
+        if not clip and not emptied:
             previous = child
             continue
-        if previous is None:
-            node.text = (node.text or "") + (child.tail or "")
-        else:
-            previous.tail = (previous.tail or "") + (child.tail or "")
+        at = list(node).index(child)
         node.remove(child)
+        if clip:
+            join(node, previous, child.text)
+            for held in child:
+                if held.tag in ("source", "track"):
+                    join(node, previous, held.tail)
+                else:
+                    node.insert(at, held)
+                    at, previous = at + 1, held
+        join(node, previous, child.tail)
         taken = True
     return taken
 
