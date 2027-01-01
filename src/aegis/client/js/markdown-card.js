@@ -10,6 +10,7 @@ const mb = (bytes) => (bytes < 10 * 1048576 ? (bytes / 1048576).toFixed(1) : Str
 
 // The line that says how the page's clips stand on this device and how much
 // room they take. Only its text and buttons change, so nothing around it moves.
+// A page with no clips has no line: draw answers whether there is one.
 function mediaLine() {
   const line = document.createElement("div");
   line.className = "markdown-media";
@@ -23,8 +24,8 @@ function mediaLine() {
   function draw(from) {
     media = from;
     const { state, done, total, bytes, of, held, failed } = media.status;
-    line.hidden = !media.synced || !total;
-    if (!total) return;
+    line.hidden = !media.synced;
+    if (!total) return false;
     const progress = `Media: ${done} of ${total} · ${mb(bytes)} of ${mb(of)} MB`;
     const here = held ? ` · ${mb(held)} MB on this device` : "";
     let text = {
@@ -40,6 +41,7 @@ function mediaLine() {
     if (said.textContent !== text) said.textContent = text;
     again.hidden = state !== "deleted";
     remove.hidden = !held && state !== "loading" && state !== "waiting";
+    return true;
   }
   return { line, draw };
 }
@@ -167,7 +169,9 @@ export async function mountMarkdown(stage, key, id, upload) {
     // At most four times a second while clips arrive.
     drawing ||= setTimeout(() => {
       drawing = 0;
-      if (media) clips.draw(media);
+      if (!media) return;
+      if (!clips.draw(media)) clips.line.remove();
+      else if (!clips.line.isConnected) controls.after(clips.line);
     }, 250);
   }
   function give(name) {
@@ -186,7 +190,6 @@ export async function mountMarkdown(stage, key, id, upload) {
     stopListening?.();
     media = openMedia(key, id, model.title, model.assets, model.kept, {revision: model.listed, held});
     if (!media) return clips.line.remove();
-    controls.after(clips.line);
     stopListening = media.listen(redraw);
     redraw();
     for (const name of asked) give(name);

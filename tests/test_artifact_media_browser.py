@@ -1332,3 +1332,16 @@ def test_a_device_with_room_again_stores_the_clips(server, browser):  # noqa: F8
     )
     assert stored(pg) == shas(clip(1))
     context.close()
+
+
+def test_a_page_without_files_gets_no_media_line_from_a_conflict(server, page):  # noqa: F811
+    wire = HeldCall(page, "markdown.state")
+    aid = media(page, server, {}, md=FORM, css=STYLE, js=PROGRAM)
+    form(page).fill("7")
+    waits(page, lambda: wire.held)
+    republish(page, server, aid, FORM + "\n\nMore.", {})
+    wire.release()
+    # The screen shows r1 and the list is r2's.
+    expect(page.get_by_role("button", name="Keep mine")).to_be_visible(timeout=10_000)
+    page.wait_for_timeout(500)
+    expect(page.locator(LINE)).to_have_count(0)
