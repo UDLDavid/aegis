@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Vídeos en artifacts · diseño</title>
+<style>
+body{font:16px/1.55 system-ui,sans-serif;max-width:44rem;margin:0 auto;padding:1rem;color:#1b2430;background:#fff}
+h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:1.8rem;border-bottom:1px solid #d5dbe3}li{margin:.3rem 0}code{background:#eef1f5;padding:0 .25em;overflow-wrap:anywhere}
+@media(prefers-color-scheme:dark){body{color:#e6e9ee;background:#14181e}h2{border-color:#333b47}code{background:#232a34}}
+</style>
+<h1>Vídeos dentro de un artifact, sin conexión y sin perder respuestas</h1>
+<p>Issue syalia-srl/aegis#1312. Estado: <b>propuesta, sin implementar</b>. Se traducirá al inglés para el PR.</p>
+
+<h2>Para qué</h2>
+<p>Revisar desde el móvil, con mala conexión, páginas con cientos de clips cortos (hasta unos 80&nbsp;MB) sin perder las respuestas.</p>
+
+<h2>Objetivos, fuera de alcance y fracasos</h2>
+<ul>
+<li><b>Objetivo:</b> los clips se ven dentro de la página; se descargan solos; con la red cortada la página abre (también tras cerrar la app), los clips se ven y las respuestas se guardan y se envían al volver.</li>
+<li><b>Fuera:</b> editar los vídeos, que el móvil suba vídeos como parte de la página, páginas HTML antiguas.</li>
+<li><b>Sería un fracaso:</b> perder una respuesta; llenar el móvil sin que se vea; que una página muerta siga ocupando sitio.</li>
+</ul>
+
+<h2>Restricciones (comprobadas en el código)</h2>
+<ul>
+<li>Fuente de la página: <code>md</code>+<code>css</code>+<code>js</code> ≤ 256&nbsp;KiB (<code>markdown_artifacts.py</code>).</li>
+<li>El marco es <code>srcdoc</code> con origen opaco y <code>default-src 'none'; img-src data:</code>: hoy no admite <code>&lt;video&gt;</code>, ni el service worker puede servirle nada (<code>artifact-runtime.js</code>).</li>
+<li>Las respuestas pendientes viven en <code>sessionStorage</code> y el montaje exige <code>markdown.read</code>: sin red no abre, y cerrar la app puede perderlas (<code>markdown-card.js</code>).</li>
+<li>Un guardado o envío fallido espera a que se pulse «Retry».</li>
+</ul>
+
+<h2>Enfoques</h2>
+<ul>
+<li><b>A. Archivos aparte (elegido).</b> La app descarga cada clip, lo guarda en el móvil y se lo pasa a la página. Reanuda por clip, borra fácil, no repite copias. Más trabajo.</li>
+<li><b>B. Base64 dentro de la fuente.</b> Más simple, pero la descarga empieza de cero si se corta y el servidor guarda la copia entera por versión. Descartado.</li>
+<li>Servir los clips desde el service worker: no funciona con un marco de origen opaco. Descartado.</li>
+</ul>
+
+<h2>Cómo funciona</h2>
+<h2>1. Lo que hace el agente</h2>
+<ul>
+<li><code>artifact_create</code> devuelve además una carpeta <code>assets/</code>. El agente deja ahí los archivos (vídeo, audio, imagen) y en la página escribe <code>&lt;video data-asset="clip01.mp4" controls playsinline&gt;</code>.</li>
+<li><code>artifact_send</code>/<code>update</code> los publica. Se rechaza con un error claro si falta un archivo citado, es un enlace simbólico, no es de un tipo admitido, pasa de 20&nbsp;MB por archivo, 200&nbsp;MB por página o 500 archivos.</li>
+<li>El servidor guarda cada archivo una vez, por su huella (<code>sha256</code>), en el estado de la sesión: una versión nueva no duplica lo que no cambió. Duran lo que dure la sesión.</li>
+</ul>
+<h2>2. Descarga</h2>
+<ul>
+<li>Al abrir la página, la app descarga los que falten, de pocos en pocos, con «34 de 244 · 12&nbsp;de&nbsp;45&nbsp;MB». Un clip solo cuenta si llega entero y su huella coincide.</li>
+<li>Si se corta, sigue al volver la red por los que faltan. Cada clip se puede ver en cuanto llega.</li>
+<li>La app entrega los bytes al marco, que crea su propia dirección <code>blob:</code>. La política del marco solo añade <code>media-src blob:</code> e <code>img-src blob:</code>; sigue sin acceso a la red.</li>
+</ul>
+<h2>3. Sin conexión y respuestas</h2>
+<ul>
+<li>La app guarda en el móvil la página (texto, estilo, código, respuestas) y abre desde ahí cuando no hay red.</li>
+<li>La cola de respuestas pendientes pasa de <code>sessionStorage</code> al almacenamiento permanente del móvil, y se envía sola al volver la red, sin pulsar «Retry». Los conflictos se siguen preguntando.</li>
+<li>«Send to Agent» sin red queda en cola y sale al volver.</li>
+</ul>
+<h2>4. Limpieza</h2>
+<ul>
+<li>Se borran los clips: cuando el servidor <b>acepta</b> un envío y no queda nada pendiente; al cerrar la página o archivar la sesión; tras 7 días sin abrirla; y, si el total pasa de 300&nbsp;MB, los de la página usada hace más tiempo.</li>
+<li>Las respuestas pendientes <b>nunca</b> se borran solas.</li>
+<li>Al arrancar aegis se eliminan los clips sin página que los reclame y las descargas a medias.</li>
+<li>La tarjeta dice siempre cuánto ocupa, con «Borrar del móvil» y «Descargar de nuevo».</li>
+<li>Si el móvil no deja guardar (lleno o modo privado), la tarjeta lo dice y la página funciona con conexión. La app pide almacenamiento persistente para que el sistema no lo borre por su cuenta.</li>
+</ul>
+<p><b>Ojo:</b> un envío a mitad de la revisión también borra los clips; habrá que descargarlos otra vez con conexión.</p>
+
+<h2>Entrega</h2>
+<ol>
+<li><b>Primera parte:</b> abrir sin conexión y que las respuestas pendientes sobrevivan a cerrar la app. Sirve por sí sola.</li>
+<li><b>Segunda parte:</b> los vídeos y la limpieza.</li>
+</ol>
+<p>Cada parte: rama limpia con PR a upstream, y además unida a <code>udl/deploy</code> del fork, de donde sale lo que se instala.</p>
+
+<h2>Pruebas</h2>
+<p>Navegador real: cortar la red, recargar y cerrar la pestaña; reconectar y comprobar que llegan las respuestas; cortar una descarga a la mitad; cada regla de limpieza; archivos rechazados. Y una prueba tuya en el móvil antes de darlo por bueno.</p>
+
+<h2>Queda a criterio de quien lo construya</h2>
+<p>Cómo se guardan los bytes (IndexedDB o Cache Storage), cuántas descargas a la vez, y el formato exacto de las direcciones de descarga.</p>
+</html>
