@@ -44,10 +44,18 @@ them, and the twenty transcripts opened most recently read as they were. A
 session never opened on this device says so. A tool row's detail needs the
 connection.
 
+A Markdown page in one of those sessions opens too, if you opened it on this
+device before, and what you answer or send there waits on the device and goes
+out when the connection returns (see the artifacts page, Markdown pages with
+no connection).
+
 Anything that needs the server is disabled offline: starting a session,
 archiving or closing one, attachments, dictation and saving Settings. When the
 connection returns, everything turns live without a reload. A browser whose
-sign-in stops working forgets everything it kept.
+sign-in stops working forgets everything it kept, except answers not yet sent:
+a page's saved state and a Markdown page's queue stay on the device, readable
+there by whoever can use this browser, until you sign in and they are sent, or
+you discard them.
 
 ## Messages written offline
 

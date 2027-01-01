@@ -1448,7 +1448,9 @@ are written at most every 2 seconds, only from what a live socket carried, and
 notifications follow live sessions only, so a cold start never pings for what
 changed while the page was closed. Offline, what needs the server is disabled
 (`.needs-net`, `js/net.js`), and a socket refused with 4401 empties the device
-(#342).
+(#342), except what the person has not sent: the Markdown queues (`mdqueue`)
+and historical pages' unsent state (`pages`). The Markdown page copies
+(`mdpages`), the last fifty opened, go with the rest.
 
 **A message written offline waits as a draft.** One per session, in the device
 store's outbox (`js/outbox.js`); writing again appends to it. On reconnect each
@@ -1884,14 +1886,37 @@ Agent publications notify the existing card through an `artifact_markdown` trans
 reloads the snapshot. A focused editor or pending write keeps its base and
 shows the new revision until the person loads it or resolves a conflict.
 
-`markdown-card.js` orders pending edits and human send requests in tab
-storage. Each send keeps its own files and state. While local grid saves
+**A Markdown page opens and keeps its answers with no connection.**
+`markdown-queue.js` holds one page's ordered queue of saves, answers and
+Sends; `markdown-card.js` only draws it. The queue is a row of the device
+store, so it outlives the tab, and the row is written before a request leaves,
+so a Send's nonce is on the device first. A row has one owner, the holder of
+the Web Lock `aegis.md.<qid>`: two tabs with different offline answers keep
+two rows, and neither overwrites the other. Without Web Locks (plain http) a
+tab owns a row by renaming it. The card opens from the server, or, when it is
+out of reach or slow to answer, from the row and the page's last copy. The
+queues go out when a server's sessions arrive, with no card on screen. What
+the server refuses for good (the page closed, the session archived or gone)
+stays in its row with why, and the person copies it, sends it as a message or
+discards it (`markdown-unsent.js`): only that, or the server accepting it,
+removes an answer.
+
+Two server answers make a resent queue safe. `markdown.save` answers the same
+person's save, sent again on the same base while nothing has followed it, as
+it answered the first time, so a lost reply is not a conflict. `markdown.send`
+answers an accepted receipt again, even once the page is closed, and reserves
+nothing there.
+
+Each send keeps its own files and state. While local grid saves
 are pending, the client can follow the captured state through consecutive
 server reconciliations to a specific interaction version. The files must
 still match the gesture. Conflict recovery drops this allowance and replays
 the queue from its confirmed source. A changed snapshot then requires a new
-gesture. Only competing writes require a choice between the local
-draft and the published version. Interactive waits for queued source
+gesture. Competing writes require a choice between the local
+draft and the published version, and so does a Send: one whose revision or
+answer version is no longer the current one, and that has no receipt, is
+answered as a conflict and nothing is reserved, so a Send that waited never
+delivers the older page unasked. Interactive waits for queued source
 saves before mounting with the confirmed state.
 Only Interactive has a scriptable, opaque frame. Its parser-first
 bootstrap posts state, capture confirmations and trusted keyboard events

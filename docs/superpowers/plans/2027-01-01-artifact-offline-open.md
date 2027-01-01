@@ -71,6 +71,7 @@
 
 - **Reopening is not a snapshot** (Task 5). A reopened session reaches a tab as a `sessions` patch, and its transcript is not rebuilt. So `app.js` also calls `flushMarkdown` for a session that appears in a patch, a stage that failed with `archived` is remembered and drawn again, and a card mounting a queue marked `archived` tries it once. A card still live also shows the panel for a row the server has refused for good.
 - **Send as message holds its queue** (Task 5). While it is on its way the row is not drained, and is locked against other tabs; new answers drop the kept nonce, so a later press is a new message. It reopens when `session.send` answers `archived`, whatever the row's `why`, so a closed page in an archived session works too. Discard is told to the other tabs over `BroadcastChannel` `aegis.md`, or one that holds the row would write it back. `unsentPanel(row, {why, call, done})` takes the place of `{call, discard}`.
+- **Handed over pushed** (Task 6). The branch was pushed to `origin`, as the person asked when handing out the slice; no PR and no merge.
 - **Known limit: a Send that arrived, then archived.** The receipt is answered again for a closed page in an open session. If the reply was lost and the session was archived before the reconnect, the answers are shown as not sent, although the transcript has them, and Send as message would repeat them. Reopening the session answers the receipt and removes the row. Not fixed in part 1.
 - **Known limit: a missing page reads as a missing session.** `no_artifact` and `no_session` both become `missing`, whose panel says "the session no longer exists" and has no Send as message.
 - **Known limit: reads have no stall timer** (E-06). Only `markdown.state`, `markdown.save` and `markdown.send` drop a socket that stalls. A socket that goes silent during a flush's `markdown.read` holds that flush round until the socket closes.
@@ -469,7 +470,7 @@ In `markdown.send`, resolve with `reading=True`. If the page is not live, answer
 - Modify: `DESIGN.md` ("The device keeps what it saw", "A page's state outlives the connection", the `markdown-card.js` paragraph), `src/aegis/help/artifacts.md` ("Edit and send", "Pages written with no connection"), `src/aegis/help/phone.md` ("Without a connection"), the spec's status line
 - Create: `changelog.d/1312-artifact-offline-open.added.md`
 
-- [ ] **Step 1: Correct every sentence this change makes false**
+- [x] **Step 1: Correct every sentence this change makes false**
 
 - `help/artifacts.md`: "Keep the tab open until the save finishes. Reloading that tab recovers the queue." Say instead that answers and Sends wait on the device, also with the app closed, and describe the closed-page panel.
 - `help/phone.md`: "A browser whose sign-in stops working forgets everything it kept." Add the exception, and say that a page with unsent answers stays readable on that device until they are sent or discarded.
@@ -477,16 +478,16 @@ In `markdown.send`, resolve with `reading=True`. If the page is not live, answer
 - `DESIGN.md`: the two new stores, one owner per queue (Web Locks) and why, write before send, what `clearDevice` keeps, and "in tab storage".
 - Spec: status "part 1 implemented, part 2 proposed", and its English translation for the PR, as its first lines promise.
 
-- [ ] **Step 2: Run the gates for what changed**
+- [x] **Step 2: Run the gates for what changed**
 
 Run: `make lint-docs && make changelog-check && uv run pytest -q tests/test_help_pages.py tests/test_labels.py tests/test_policy_names.py tests/test_artifact_revisions.py && uv run pytest -q tests/test_artifact_offline_open_browser.py`
 Expected: all pass.
 
-- [ ] **Step 3: Exercise it against a fresh `aegis serve`** started after the last commit, at 1440 and 390 px: the saved copy, a waiting Send, a conflict after a reconnect, the closed-page panel and the archived one. Keep one screenshot of each for the PR.
+- [x] **Step 3: Exercise it against a fresh `aegis serve`** started after the last commit, at 1440 and 390 px: the saved copy, a waiting Send, a conflict after a reconnect, the closed-page panel and the archived one. Keep one screenshot of each for the PR.
 
-- [ ] **Step 4: Commit** `docs(artifacts): describe pages that open offline (#1312)`
+- [x] **Step 4: Commit** `docs(artifacts): describe pages that open offline (#1312)`
 
-- [ ] **Step 5: Hand over, without pushing or merging**
+- [x] **Step 5: Hand over, without pushing or merging**
 
 - The branch is stacked on #1311. AGENTS.md forbids a PR on another PR's branch, so this one opens after #1311 merges, rebased on `origin/main`.
 - Joining `udl/deploy` and the test on the person's own Android phone come before calling part 1 good. Both are the person's decision.

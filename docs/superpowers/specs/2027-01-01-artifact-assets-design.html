@@ -1,88 +1,88 @@
 <!doctype html>
-<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Vídeos en artifacts · diseño</title>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Videos in artifacts: design</title>
 <style>
 body{font:16px/1.55 system-ui,sans-serif;max-width:44rem;margin:0 auto;padding:1rem;color:#1b2430;background:#fff}
 h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:1.8rem;border-bottom:1px solid #d5dbe3}li{margin:.3rem 0}code{background:#eef1f5;padding:0 .25em;overflow-wrap:anywhere}
 @media(prefers-color-scheme:dark){body{color:#e6e9ee;background:#14181e}h2{border-color:#333b47}code{background:#232a34}}
 </style>
-<h1>Vídeos dentro de un artifact, sin conexión y sin perder respuestas</h1>
-<p>Issue syalia-srl/aegis#1312. Estado: <b>propuesta, sin implementar</b>. Se traducirá al inglés para el PR.</p>
+<h1>Videos inside an artifact, with no connection and without losing answers</h1>
+<p>Issue syalia-srl/aegis#1312. Status: <b>part 1 implemented, part 2 proposed</b>.</p>
 
-<h2>Para qué</h2>
-<p>Revisar desde el móvil, con mala conexión, páginas con cientos de clips cortos (hasta unos 80&nbsp;MB) sin perder las respuestas.</p>
+<h2>What for</h2>
+<p>To review, from a phone on a bad connection, pages with hundreds of short clips (up to about 80&nbsp;MB) without losing the answers.</p>
 
-<h2>Objetivos, fuera de alcance y fracasos</h2>
+<h2>Goals, out of scope and failures</h2>
 <ul>
-<li><b>Objetivo:</b> los clips se ven dentro de la página; se descargan solos; con la red cortada la página abre (también tras cerrar la app), los clips se ven y las respuestas se guardan y se envían al volver.</li>
-<li><b>Fuera:</b> editar los vídeos, que el móvil suba vídeos como parte de la página, páginas HTML antiguas.</li>
-<li><b>Sería un fracaso:</b> perder una respuesta; llenar el móvil sin que se vea; que una página muerta siga ocupando sitio.</li>
-</ul>
-
-<h2>Restricciones (comprobadas en el código)</h2>
-<ul>
-<li>Fuente de la página: <code>md</code>+<code>css</code>+<code>js</code> ≤ 256&nbsp;KiB (<code>markdown_artifacts.py</code>).</li>
-<li>El marco es <code>srcdoc</code> con origen opaco y <code>default-src 'none'; img-src data:</code>: hoy no admite <code>&lt;video&gt;</code>, ni el service worker puede servirle nada (<code>artifact-runtime.js</code>).</li>
-<li>Las respuestas pendientes viven en <code>sessionStorage</code> y el montaje exige <code>markdown.read</code>: sin red no abre, y cerrar la app puede perderlas (<code>markdown-card.js</code>).</li>
-<li>Un guardado o envío fallido espera a que se pulse «Retry».</li>
+<li><b>Goal:</b> the clips play inside the page; they download by themselves; with the network cut the page opens (also after closing the app), the clips play, and the answers are kept and sent when it returns.</li>
+<li><b>Out of scope:</b> editing the videos, the phone uploading videos as part of the page, historical HTML pages.</li>
+<li><b>It would be a failure:</b> to lose an answer; to fill the phone without it showing; for a dead page to keep taking space.</li>
 </ul>
 
-<h2>Enfoques</h2>
+<h2>Constraints (checked in the code before part 1)</h2>
 <ul>
-<li><b>A. Archivos aparte (elegido).</b> La app descarga cada clip, lo guarda en el móvil y se lo pasa a la página. Reanuda por clip, borra fácil, no repite copias. Más trabajo.</li>
-<li><b>B. Base64 dentro de la fuente.</b> Más simple, pero la descarga empieza de cero si se corta y el servidor guarda la copia entera por versión. Descartado.</li>
-<li>Servir los clips desde el service worker: no funciona con un marco de origen opaco. Descartado.</li>
+<li>Page source: <code>md</code>+<code>css</code>+<code>js</code> ≤ 256&nbsp;KiB (<code>markdown_artifacts.py</code>).</li>
+<li>The frame is <code>srcdoc</code> with an opaque origin and <code>default-src 'none'; img-src data:</code>: today it allows no <code>&lt;video&gt;</code>, and the service worker cannot serve it anything (<code>artifact-runtime.js</code>).</li>
+<li>Pending answers lived in <code>sessionStorage</code> and mounting required <code>markdown.read</code>: with no network the page did not open, and closing the app could lose them (<code>markdown-card.js</code>). Part 1 ends this.</li>
+<li>A failed save or Send waited for «Retry». Part 1 ends this too.</li>
 </ul>
 
-<h2>Cómo funciona</h2>
-<h2>1. Lo que hace el agente</h2>
+<h2>Approaches</h2>
 <ul>
-<li><code>artifact_create</code> devuelve además una carpeta <code>assets/</code>. El agente deja ahí los archivos (vídeo, audio, imagen) y en la página escribe <code>&lt;video data-asset="clip01.mp4" controls playsinline&gt;</code>.</li>
-<li><code>artifact_send</code>/<code>update</code> los publica. Se rechaza con un error claro si falta un archivo citado, es un enlace simbólico, no es de un tipo admitido, pasa de 20&nbsp;MB por archivo, 200&nbsp;MB por página o 500 archivos.</li>
-<li>El servidor guarda cada archivo una vez, por su huella (<code>sha256</code>), en el estado de la sesión: una versión nueva no duplica lo que no cambió. Duran lo que dure la sesión.</li>
-</ul>
-<h2>2. Descarga</h2>
-<ul>
-<li>Al abrir la página, la app descarga los que falten, de pocos en pocos, con «34 de 244 · 12&nbsp;de&nbsp;45&nbsp;MB». Un clip solo cuenta si llega entero y su huella coincide.</li>
-<li>Si se corta, sigue al volver la red por los que faltan. Cada clip se puede ver en cuanto llega.</li>
-<li>La app entrega los bytes al marco, que crea su propia dirección <code>blob:</code>. La política del marco solo añade <code>media-src blob:</code> e <code>img-src blob:</code>; sigue sin acceso a la red.</li>
-</ul>
-<h2>3. Sin conexión y respuestas</h2>
-<ul>
-<li>La app guarda en el móvil la página (texto, estilo, código, respuestas) y abre desde ahí cuando no hay red.</li>
-<li>La cola de respuestas pendientes pasa de <code>sessionStorage</code> al almacenamiento permanente del móvil, y se envía sola al volver la red, con aegis abierto (en cualquier pantalla; con la app cerrada sale al abrirla), sin pulsar «Retry». Los conflictos se siguen preguntando.</li>
-<li>«Send to Agent» sin red queda en cola y sale al volver.</li>
-</ul>
-<h2>4. Limpieza</h2>
-<ul>
-<li>Se borran los clips: cuando el servidor <b>acepta</b> un envío y no queda nada pendiente; al cerrar la página o archivar la sesión; tras 7 días sin abrirla; y, si el total pasa de 300&nbsp;MB, los de la página usada hace más tiempo.</li>
-<li>Las respuestas pendientes <b>nunca</b> se borran solas.</li>
-<li>Al arrancar aegis se eliminan los clips sin página que los reclame y las descargas a medias.</li>
-<li>La tarjeta dice siempre cuánto ocupa, con «Borrar del móvil» y «Descargar de nuevo».</li>
-<li>Si el móvil no deja guardar (lleno o modo privado), la tarjeta lo dice y la página funciona con conexión. La app pide almacenamiento persistente para que el sistema no lo borre por su cuenta.</li>
-</ul>
-<p><b>Ojo:</b> un envío a mitad de la revisión también borra los clips; habrá que descargarlos otra vez con conexión.</p>
-
-<h2>Casos difíciles (decisiones mías, revísalas)</h2>
-<ul>
-<li><b>La página se cerró o la sesión se archivó antes de poder enviar:</b> las respuestas no se tiran. La tarjeta las muestra con «Copiar», «Enviar como mensaje» y «Descartar».</li>
-<li><b>La sesión del navegador caduca:</b> las respuestas sin enviar se conservan en el móvil (los vídeos no) y reaparecen al volver a entrar. Es una excepción a la regla actual de vaciar el dispositivo al salir.</li>
-<li><b>El agente publica otra versión con más o menos clips:</b> las respuestas se conservan. Cambiar el contenido de un clip exige darle un nombre nuevo.</li>
-<li><b>Clips borrados:</b> no se vuelven a descargar solos; se piden con «Descargar de nuevo».</li>
-<li><b>Servidor:</b> los archivos de una página se borran al cerrarla o archivar la sesión. La limpieza «al arrancar» es la de la app del móvil, no la del servidor.</li>
-<li><b>Móvil de referencia:</b> Chrome en Android (es el que tiene las notificaciones activadas).</li>
-<li><b>Relación con #1311:</b> se construye encima. La base de datos del móvil pasa a la versión siguiente y crea todos los almacenes que falten.</li>
+<li><b>A. Separate files (chosen).</b> The app downloads each clip, keeps it on the phone and hands it to the page. It resumes per clip, deletes easily and repeats no copies. More work.</li>
+<li><b>B. Base64 inside the source.</b> Simpler, but a cut download starts from zero and the server keeps a whole copy per version. Rejected.</li>
+<li>Serving the clips from the service worker: it does not work with a frame of opaque origin. Rejected.</li>
 </ul>
 
-<h2>Entrega</h2>
+<h2>How it works</h2>
+<h2>1. What the agent does</h2>
+<ul>
+<li><code>artifact_create</code> also answers an <code>assets/</code> folder. The agent leaves the files there (video, audio, image) and writes <code>&lt;video data-asset="clip01.mp4" controls playsinline&gt;</code> in the page.</li>
+<li><code>artifact_send</code>/<code>update</code> publishes them. It is refused with a clear error if a named file is missing, is a symbolic link, is not of an accepted type, or goes over 20&nbsp;MB per file, 200&nbsp;MB per page or 500 files.</li>
+<li>The server keeps each file once, by its fingerprint (<code>sha256</code>), in the session's state: a new version does not duplicate what did not change. They last as long as the session.</li>
+</ul>
+<h2>2. Download</h2>
+<ul>
+<li>On opening the page, the app downloads the missing ones, a few at a time, showing «34 of 244 · 12&nbsp;of&nbsp;45&nbsp;MB». A clip counts only if it arrives whole and its fingerprint matches.</li>
+<li>If it is cut, it goes on with the missing ones when the network returns. Each clip can be played as soon as it arrives.</li>
+<li>The app hands the bytes to the frame, which makes its own <code>blob:</code> address. The frame's policy only gains <code>media-src blob:</code> and <code>img-src blob:</code>; it still has no network access.</li>
+</ul>
+<h2>3. No connection, and answers</h2>
+<ul>
+<li>The app keeps the page on the phone (text, style, code, answers) and opens it from there when there is no network.</li>
+<li>The queue of pending answers moves from <code>sessionStorage</code> to the phone's permanent storage and goes out by itself when the network returns, with aegis open (on any screen; with the app closed it goes out when it is opened), without pressing «Retry». Conflicts still ask.</li>
+<li>«Send to Agent» with no network is queued and goes out on return.</li>
+</ul>
+<h2>4. Cleanup</h2>
+<ul>
+<li>The clips are deleted: when the server <b>accepts</b> a Send and nothing is pending; when the page is closed or the session archived; after 7 days without opening it; and, if the total goes over 300&nbsp;MB, those of the page used longest ago.</li>
+<li>Pending answers are <b>never</b> deleted by themselves.</li>
+<li>When aegis starts, clips no page claims and half-done downloads are removed.</li>
+<li>The card always says how much space it takes, with «Delete from phone» and «Download again».</li>
+<li>If the phone cannot store (full, or private mode), the card says so and the page works with a connection. The app asks for persistent storage so that the system does not delete it on its own.</li>
+</ul>
+<p><b>Note:</b> a Send in the middle of the review also deletes the clips; they will have to be downloaded again with a connection.</p>
+
+<h2>Hard cases (my decisions, review them)</h2>
+<ul>
+<li><b>The page was closed or the session archived before the answers could be sent:</b> they are not thrown away. The card shows them with «Copy», «Send as message» and «Discard».</li>
+<li><b>The browser's sign-in expires:</b> unsent answers stay on the phone (the videos do not) and come back on signing in again. An exception to the rule of emptying the device on sign-out.</li>
+<li><b>The agent publishes another version with more or fewer clips:</b> the answers are kept. Changing a clip's content requires a new name.</li>
+<li><b>Deleted clips:</b> they are not downloaded again by themselves; «Download again» asks for them.</li>
+<li><b>Server:</b> a page's files are deleted when it is closed or the session archived. The cleanup «on start» is the phone app's, not the server's.</li>
+<li><b>Reference phone:</b> Chrome on Android (the one with notifications on).</li>
+<li><b>Relation to #1311:</b> built on top of it. The phone's database moves to the next version and creates every store that is missing.</li>
+</ul>
+
+<h2>Delivery</h2>
 <ol>
-<li><b>Primera parte:</b> abrir sin conexión y que las respuestas pendientes sobrevivan a cerrar la app. Sirve por sí sola.</li>
-<li><b>Segunda parte:</b> los vídeos y la limpieza.</li>
+<li><b>First part:</b> opening with no connection, and pending answers surviving the app being closed. Useful by itself. Implemented: <code>docs/superpowers/plans/2027-01-01-artifact-offline-open.md</code> records where it departs from this text.</li>
+<li><b>Second part:</b> the videos and the cleanup.</li>
 </ol>
-<p>Cada parte: rama limpia con PR a upstream, y además unida a <code>udl/deploy</code> del fork, de donde sale lo que se instala.</p>
+<p>Each part: a clean branch with a PR to upstream, and also joined to the fork's <code>udl/deploy</code>, which is what gets installed.</p>
 
-<h2>Pruebas</h2>
-<p>Navegador real: cortar la red, recargar y cerrar la pestaña; reconectar y comprobar que llegan las respuestas; cortar una descarga a la mitad; cada regla de limpieza; archivos rechazados. Y una prueba tuya en el móvil antes de darlo por bueno.</p>
+<h2>Tests</h2>
+<p>A real browser: cut the network, reload and close the tab; reconnect and check the answers arrive; cut a download half way; each cleanup rule; refused files. And a test on the phone by the person before calling it good.</p>
 
-<h2>Queda a criterio de quien lo construya</h2>
-<p>Cómo se guardan los bytes (IndexedDB o Cache Storage), cuántas descargas a la vez, y el formato exacto de las direcciones de descarga.</p>
+<h2>Left to whoever builds it</h2>
+<p>How the bytes are stored (IndexedDB or Cache Storage), how many downloads at once, and the exact format of the download addresses.</p>
 </html>
