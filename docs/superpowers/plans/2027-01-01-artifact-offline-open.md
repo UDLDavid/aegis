@@ -317,7 +317,7 @@ Expected: FAIL with `offline: not connected` in the stage.
   - `row.why`: `""`, `"conflict"`, `"invalid"`, `"refused"`; Task 5 adds `"closed"`, `"archived"`, `"missing"`.
   - `artifacts.setup` takes two more options: `drop: () => app.conn.drop()` and `go: (hash) => go(hash)`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 def test_a_send_pressed_offline_goes_out_from_the_fleet(server, browser):
@@ -359,12 +359,12 @@ def test_a_linked_servers_page_sends_when_its_link_returns(linked, browser):
     # page seen from alpha, start beta: the answer is in beta's database.
 ```
 
-- [ ] **Step 2: Run them and see them fail**
+- [x] **Step 2: Run them and see them fail**
 
 Run: `uv run pytest -q tests/test_artifact_offline_open_browser.py -k "fleet or two_tabs or stalled_send or signing_in or file_is_gone or linked"`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 - In `flush()`, a code in `UNREACHED` sets `waiting` and the status in the first test. Any other refusal behaves as today (`error` with Retry, or `invalid`), and `reached()` retries an `error` once per reconnect.
 - Add the code `no_upload`, which a lost upload answers (`src/aegis/attachments.py:93`), to the list that sets `invalid`, next to `table_policy` and `bad_params`. Otherwise a Send whose file is gone blocks its queue with no way out.
@@ -374,9 +374,9 @@ Expected: FAIL.
 - Toasts (`artifacts.js`): `Sent: <title>` for Sends accepted without their card on screen, and `<title> needs you: its answers were not sent` with the action `Open`, which goes to `#s=<key>`. An answer saved without a Send says nothing.
 - A call that stalls: in `artifacts.js`, `markdown.state`, `markdown.save` and `markdown.send` call `drop()` when no reply came in `10000 + bytes / 4` ms, `bytes` being the length of the JSON sent. The size term keeps a slow link that is still moving a 256 KiB page from being cut in a loop. Clear the timer when the call settles.
 
-- [ ] **Step 4: Run the whole new file, `tests/test_artifact_delivery_browser.py` and `tests/test_artifact_offline_state_browser.py`.** Expected: PASS.
+- [x] **Step 4: Run the whole new file, `tests/test_artifact_delivery_browser.py` and `tests/test_artifact_offline_state_browser.py`.** Expected: PASS.
 
-- [ ] **Step 5: Commit** `feat(artifacts): send waiting answers when the server is reachable, on any screen (#1312)`
+- [x] **Step 5: Commit** `feat(artifacts): send waiting answers when the server is reachable, on any screen (#1312)`
 
 ---
 

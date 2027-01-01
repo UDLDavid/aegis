@@ -1,7 +1,9 @@
 """Markdown pages that open offline and keep their answers (#1312)."""
 
 import json
+import re
 import sqlite3
+import time
 from contextlib import closing, suppress
 from pathlib import Path
 
@@ -18,7 +20,7 @@ from .test_artifact_autosave_browser import (
 )
 from .test_artifact_bridge_browser import FORM, PROGRAM, STYLE, form
 from .test_artifact_table_browser import table, verify_grid_delivery
-from .test_browser import browser, page, server, wait_for_device_copy  # noqa: F401
+from .test_browser import browser, linked, page, server, wait_for_device_copy  # noqa: F401
 from .test_markdown_conflicts_browser import Hold, publish
 
 pytestmark = [pytest.mark.browser, pytest.mark.slow]
@@ -26,6 +28,7 @@ pytestmark = [pytest.mark.browser, pytest.mark.slow]
 STORE = "import('/static/js/devicestore.js')"
 QUEUE = "import('/static/js/markdown-queue.js')"
 STATUS = ".markdown-stage [role=status]"
+WAITING = "On this device · goes out when the connection is back"
 NO_STORE = "Object.defineProperty(window, 'indexedDB', { value: undefined });"
 
 
@@ -203,7 +206,8 @@ def rows(pg):
 
 class LostReply:
     """Forward one `op`, swallow its reply and drop the socket: the server has
-    saved, and the page does not know. With `hold`, that call of `op` or any
+    saved, and the page does not know. The page then stays offline until `down`
+    is cleared. With `hold`, that call of `op` or any
     other waits for resume(). With `refuse`, the next call of that op is answered
     with a conflict, as a server older than the replayable save answers it."""
 
@@ -213,9 +217,13 @@ class LostReply:
         self.release = None
         self.refuse = None
         self.refused = 0
+        self.down = False
         pg.route_web_socket("**/ws", self.route)
 
     def route(self, ws):
+        if self.down:
+            ws.on_message(lambda _: ws.close())
+            return
         upstream = ws.connect_to_server()
         lost = refusing = None
 
@@ -234,6 +242,7 @@ class LostReply:
         def reply(raw):
             m = json.loads(raw)
             if m.get("t") == "reply" and m.get("id") == lost:
+                self.down = True
                 ws.close()
                 return
             if m.get("t") == "reply" and m.get("id") == refusing:
@@ -274,7 +283,8 @@ def test_a_reply_lost_after_the_save_is_not_a_conflict(server, page):  # noqa: F
     create(page, server, FORM, STYLE, PROGRAM)
     wire.op = "markdown.state"
     form(page).fill("4")
-    expect(page.locator(STATUS)).to_contain_text("Save failed")
+    expect(page.locator(STATUS)).to_have_text(WAITING)
+    wire.down = False
     page.reload()
     expect(page.locator(STATUS)).to_have_text("Saved r1")
     expect(page.locator(".markdown-conflict")).to_have_count(0)
@@ -283,7 +293,8 @@ def test_a_reply_lost_after_the_save_is_not_a_conflict(server, page):  # noqa: F
     click(page, "Source")
     wire.op = "markdown.save"
     replace(page, "md", FORM.replace("Cafe", "Later"))
-    expect(page.locator(STATUS)).to_contain_text("Save failed")
+    expect(page.locator(STATUS)).to_have_text(WAITING)
+    wire.down = False
     page.reload()
     expect(page.locator(STATUS)).to_have_text("Saved r2")
     expect(page.locator(".markdown-conflict")).to_have_count(0)
@@ -305,7 +316,7 @@ def test_an_answer_from_another_device_is_not_overwritten(server, browser):  # n
     expect(pg.locator(".markdown-conflict")).to_be_visible()
     wire.op = "markdown.save"
     click(pg, "Keep mine")
-    expect(pg.locator(STATUS)).to_contain_text("Save failed")
+    expect(pg.locator(STATUS)).to_have_text(WAITING)
     other = browser.new_page(storage_state=context.storage_state())
     other.goto(pg.url)
     expect(other.locator(STATUS)).to_have_text("Saved r3")
@@ -313,6 +324,7 @@ def test_an_answer_from_another_device_is_not_overwritten(server, browser):  # n
     until(other, "async () => (await %s).mdQueueAll().then((r) => !r.length)" % STORE)
     expect(other.locator(STATUS)).to_have_text("Saved r3")
     assert last_answer(server, aid) == {"qty": 9}
+    wire.down = False
     pg.reload()
     expect(pg.locator(".markdown-conflict")).to_contain_text('"qty": 9')
     assert last_answer(server, aid) == {"qty": 9}
@@ -327,8 +339,9 @@ def test_an_older_server_s_conflict_with_our_own_save_is_not_asked(server, page)
     click(page, "Source")
     lost.op = "markdown.save"
     replace(page, "md", FORM.replace("Cafe", "Later"))
-    expect(page.locator(STATUS)).to_contain_text("Save failed")
+    expect(page.locator(STATUS)).to_have_text(WAITING)
     lost.refuse = "markdown.save"
+    lost.down = False
     page.reload()
     expect(page.locator(STATUS)).to_have_text("Saved r2")
     expect(page.locator(".markdown-conflict")).to_have_count(0)
@@ -354,7 +367,8 @@ def test_a_send_behind_a_grid_save_whose_reply_was_lost(server, page, partial): 
     click(page, "Send to Agent")
     queued(page, "nonce")
     wire.resume()
-    expect(status).to_contain_text("Save failed")
+    expect(status).to_have_text(WAITING)
+    wire.down = False
     page.reload()
     expect(status).to_have_text("Accepted")
     verify_grid_delivery(page, server, "3", "Quantity", "9")
@@ -726,3 +740,260 @@ def test_a_stalled_read_opens_the_copy(server, page):  # noqa: F811
     expect(page.locator(STATUS)).to_have_text("Saved copy r1 · no connection")
     wire.resume()
     expect(page.locator(STATUS)).to_have_text("Saved r1")
+
+
+ASKS = "Report needs you: its answers were not sent"
+FLUSH = "async () => (await %s).flushQueues(() => true)" % QUEUE
+
+
+def fleet(context, srv):
+    """A new tab that shows no card."""
+    pg = context.new_page()
+    pg.goto(re.match(r"https?://[^/]+", srv.url).group(0) + "/#fleet")
+    pg.wait_for_selector("#a2[data-view=fleet]")
+    return pg
+
+
+def sent(pg, aid):
+    return pg.locator(".row.user", has_text=f"Markdown {aid}")
+
+
+def test_a_send_pressed_offline_goes_out_from_the_fleet(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    url = pg.url
+    net.cut()
+    form(pg).fill("4")
+    queued(pg, '"qty":4')
+    click(pg, "Send to Agent")
+    expect(pg.locator(STATUS)).to_have_text(WAITING)
+    queued(pg, "nonce")
+    pg.close()
+    tab = fleet(context, server)
+    net.restore()
+    expect(tab.locator(".toast", has_text="Sent: Report")).to_be_visible(timeout=BACK)
+    unqueued(tab)
+    assert last_answer(server, aid) == {"qty": 4}
+    tab.goto(url)
+    expect(sent(tab, aid)).to_have_count(1)
+    context.close()
+
+
+def test_two_tabs_keep_their_own_offline_answers(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    first = context.new_page()
+    aid = create(first, server, FORM, STYLE, PROGRAM)
+    second = context.new_page()
+    second.goto(first.url)
+    expect(form(second)).to_have_value("2")
+    net.cut()
+    form(first).fill("4")
+    queued(first, '"qty":4')
+    form(second).fill("9")
+    queued(second, '"qty":9')
+    assert len(rows(first)) == 2
+    first.close()
+    second.close()
+    tab = fleet(context, server)
+    net.restore()
+    toast = tab.locator(".toast", has_text=ASKS)
+    expect(toast).to_be_visible(timeout=BACK)
+    assert [r["why"] for r in rows(tab)] == ["conflict"]
+    assert last_answer(server, aid) == {"qty": 4}
+    # The next reconnect finds the same reason, and does not repeat itself.
+    assert tab.evaluate(FLUSH) == {"sent": [], "asks": []}
+    toast.get_by_role("button", name="Open").click()
+    expect(tab.locator(".markdown-conflict")).to_contain_text('"qty": 9')
+    click(tab, "Keep mine")
+    unqueued(tab)
+    assert last_answer(server, aid) == {"qty": 9}
+    context.close()
+
+
+def test_the_card_on_screen_takes_a_row_that_asks(server, browser):  # noqa: F811
+    context = browser.new_context()
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    other = context.new_page()
+    wire = Hold(other)
+    other.goto(pg.url)
+    expect(form(other)).to_have_value("2")
+    wire.op = "markdown.state"
+    form(other).fill("4")
+    queued(other, '"qty":4')
+    other.close()
+    form(pg).fill("9")
+    until(pg, "async () => (await %s).mdQueueAll().then((r) => r.length === 1)" % STORE)
+    assert pg.evaluate(FLUSH) == {"sent": [], "asks": []}  # the card says it itself
+    expect(pg.locator(".markdown-conflict")).to_contain_text('"qty": 4')
+    assert last_answer(server, aid) == {"qty": 9}
+    context.close()
+
+
+def test_a_card_that_opens_during_a_flush_keeps_the_queue(server, browser):  # noqa: F811
+    context = browser.new_context()
+    first = context.new_page()
+    wire = Hold(first)
+    aid = create(first, server, FORM, STYLE, PROGRAM)
+    key = first.url.split("#s=")[1]
+    wire.op = "markdown.state"
+    form(first).fill("4")
+    queued(first, '"qty":4')
+    first.close()
+    tab = context.new_page()
+    other = Hold(tab)
+    tab.goto(re.match(r"https?://[^/]+", server.url).group(0) + "/#fleet")
+    tab.wait_for_selector("#a2[data-view=fleet]")
+    # The flush on connect may already have sent it; queue it again by hand.
+    unqueued(tab)
+    tab.evaluate(
+        """async ([key, id]) => (await %s).mdQueuePut({ qid: 'q1', key, id, title: 'Report', why: '',
+          draft: { version: 1, revision: 1, state: { response: { qty: 5 } }, files: {}, confirmed: {},
+            pending: [{ value: { response: { qty: 5 } } }] } })"""
+        % STORE,
+        [key, aid],
+    )
+    other.op = "markdown.read"
+    tab.evaluate(
+        "async () => { const q = await %s; window.flushing = q.flushQueues(() => true); }"
+        % QUEUE
+    )
+    end = time.monotonic() + 8
+    while not other.release:
+        assert time.monotonic() < end, "the flush never read the page"
+        tab.wait_for_timeout(50)
+    tab.evaluate(
+        """async ([key, id]) => {
+      const q = await %s;
+      window.card = q.openQueue(key, id);
+    }"""
+        % QUEUE,
+        [key, aid],
+    )
+    other.resume()
+    got = tab.evaluate(
+        """async () => {
+      await window.flushing;
+      const model = await window.card;
+      const held = (await navigator.locks.query()).held.map((l) => l.name);
+      return { qid: model.qid, held: held.includes('aegis.md.q1') };
+    }"""
+    )
+    assert got == {"qid": "q1", "held": True}
+    assert last_answer(server, aid) == {"qty": 5}
+    context.close()
+
+
+class Stall:
+    """Forward `markdown.send`, then swallow all that socket hears, without
+    closing it: a signal that went quiet. Later sockets work."""
+
+    def __init__(self, pg):
+        self.armed = False
+        self.sockets = 0
+        pg.route_web_socket("**/ws", self.route)
+
+    def route(self, ws):
+        self.sockets += 1
+        upstream = ws.connect_to_server()
+        quiet = False
+
+        def request(raw):
+            nonlocal quiet
+            if self.armed and json.loads(raw).get("op") == "markdown.send":
+                self.armed, quiet = False, True
+            upstream.send(raw)
+
+        def reply(raw):
+            if not quiet:
+                ws.send(raw)
+
+        ws.on_message(request)
+        upstream.on_message(reply)
+
+
+def test_a_stalled_send_arrives_once(server, page):  # noqa: F811
+    wire = Stall(page)
+    aid = create(page, server, FORM, STYLE, PROGRAM)
+    form(page).fill("4")
+    unqueued(page)
+    wire.armed = True
+    click(page, "Send to Agent")
+    expect(page.locator(STATUS)).to_have_text("Accepted", timeout=30000)
+    expect(sent(page, aid)).to_have_count(1)
+    assert wire.sockets == 2
+    unqueued(page)
+
+
+def test_signing_in_again_sends_what_was_waiting(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    net.cut()
+    form(pg).fill("4")
+    queued(pg, '"qty":4')
+    context.clear_cookies()
+    net.restore()
+    pg.reload()
+    expect(pg.locator("#login")).to_be_visible(timeout=BACK)
+    assert len(rows(pg)) == 1
+    assert pg.evaluate("async () => (await %s).loadFleet()" % STORE) is None
+    token = (server.root / ".aegis" / "state" / "token").read_text().strip()
+    pg.fill("#login-token", token)
+    with pg.expect_navigation():
+        pg.press("#login-token", "Enter")
+    unqueued(pg)
+    assert last_answer(server, aid) == {"qty": 4}
+    context.close()
+
+
+def test_a_queued_send_whose_file_is_gone_can_be_discarded(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    pg.get_by_label("Attach to next send").set_input_files(
+        dict(name="note.txt", mimeType="text/plain", buffer=b"note")
+    )
+    expect(pg.locator(STATUS)).to_contain_text("Attached")
+    net.cut()
+    form(pg).fill("4")
+    queued(pg, '"qty":4')
+    click(pg, "Send to Agent")
+    queued(pg, "nonce")
+    server.stop()
+    server.start()  # it forgets the files staged for the next send
+    net.restore()
+    discard = pg.locator(".markdown-stage").get_by_role("button", name="Discard send")
+    expect(discard).to_be_visible(timeout=BACK)
+    discard.click()
+    unqueued(pg)
+    assert last_answer(server, aid) == {"qty": 4}
+    context.close()
+
+
+def test_a_linked_servers_page_sends_when_its_link_returns(linked, browser):  # noqa: F811
+    context = browser.new_context()
+    pg = context.new_page()
+    remote = linked.beta
+    aid = create(pg, remote, FORM, STYLE, PROGRAM)
+    lid = pg.url.split("#s=")[1]
+    pg.goto(linked.alpha.url)
+    pg.click(f"#tablist .tab[data-id='beta/{lid}']")
+    expect(form(pg)).to_have_value("2")
+    remote.stop()
+    form(pg).fill("4")
+    queued(pg, '"qty":4')
+    expect(pg.locator(STATUS)).to_have_text(WAITING)
+    remote.start()
+    until(
+        pg,
+        "async () => (await %s).mdQueueAll().then((r) => !r.length)" % STORE,
+        timeout=40,
+    )
+    assert last_answer(remote, aid) == {"qty": 4}
+    context.close()

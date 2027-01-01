@@ -228,6 +228,20 @@ export const mdQueueTake = async (qid, to) => {
   });
   return done && taken;
 };
+// Say why a queue waits, if its row is still there; true when it was written.
+export const mdQueueMark = async (qid, why) => {
+  let marked = false;
+  const done = await run("mdqueue", "readwrite", (os) => {
+    const req = os.get(qid);
+    req.addEventListener("success", () => {
+      if (!req.result) return;
+      marked = true;
+      os.put({ ...req.result, why }, qid);
+    });
+    return req;
+  });
+  return done !== null && marked;
+};
 const oldestFirst = (rows) => (rows || []).sort((a, b) => a.saved_at - b.saved_at);
 export const mdQueueFor = async (key, id) =>
   oldestFirst(await run("mdqueue", "readonly", (os) => os.index("page").getAll(pageKey(key, id))));

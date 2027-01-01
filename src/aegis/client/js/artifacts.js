@@ -99,15 +99,31 @@ let keyNow = () => null; // the session on screen, read when a message arrives
 let point = () => {}; // (frame, params): a page's gesture, for the host to draw
 let dictationOf = () => null; // app.js's Dictation
 let toast = () => {};
+let drop = () => {}; // give up on a socket that stalls (protocol.js)
+let go = () => {}; // show another address of the app
 let waitOnline = async () => {};
 let local = () => true; // the key's session is on this server, not a linked one
+// A socket that stalls without closing answers nothing and keeps a queue
+// waiting on it: drop it, so the queue goes out again. The size term lets a
+// slow link that is still moving a page finish.
+const WRITES = new Set(["markdown.state", "markdown.save", "markdown.send"]);
+const STALL_MS = 10000;
+function queueCall(key, op, params) {
+  const reply = call(op, params, key);
+  if (!WRITES.has(op)) return reply;
+  const late = setTimeout(() => drop(), STALL_MS + JSON.stringify(params).length / 4);
+  return reply.finally(() => clearTimeout(late));
+}
+
 export function setup(opts) {
   dictationOf = opts.dictation ?? dictationOf;
   toast = opts.toast ?? toast;
+  drop = opts.drop ?? drop;
+  go = opts.go ?? go;
   waitOnline = opts.waitOnline ?? waitOnline;
   local = opts.local ?? local;
   call = opts.call; // (op, params, key) -> Promise; key names the session
-  setupQueues({ call: (key, op, params) => call(op, params, key) });
+  setupQueues({ call: queueCall });
   entryOf = opts.entry;
   keyNow = opts.key;
   setupCanvas(call, keyNow, waitOnline, opts.confirmVersion);
@@ -475,7 +491,14 @@ export async function flushMarkdown(own = () => true) {
     stage.replaceChildren();
     markdownStage(stage, id, key);
   }
-  await flushQueues(own);
+  const { sent, asks } = await flushQueues(own);
+  for (const { title } of sent) toast(`Sent: ${title}`, { kind: "info" });
+  for (const { title, key } of asks)
+    toast(`${title} needs you: its answers were not sent`, {
+      kind: "info",
+      ms: Infinity,
+      action: { label: "Open", run: () => go(`#s=${key}`) },
+    });
 }
 
 // Ended documents have no executable bridge or editor. Keep the saved

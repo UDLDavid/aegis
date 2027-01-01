@@ -7,17 +7,26 @@
 // reload; and a row has one owner at a time, the holder of the Web Lock
 // aegis.md.<qid>, so two tabs never overwrite each other's answers. With the
 // server out of reach a page opens from the device, its row first and then its
-// copy, and is a `copy` until the server has been heard.
+// copy, and is a `copy` until the server has been heard. A queue goes out with
+// no card on screen too (flushQueues), and what it cannot deliver by itself
+// stays in its row, with `why`.
 
-import { mdPageGet, mdPagePut, mdQueueDrop, mdQueueFor, mdQueuePut, mdQueueTake } from "./devicestore.js";
+import {
+  mdPageGet, mdPagePut, mdQueueAll, mdQueueDrop, mdQueueFor, mdQueueMark, mdQueuePut, mdQueueTake,
+} from "./devicestore.js";
 
 // Codes that mean the server was out of reach, not that it refused.
 export const UNREACHED = new Set(["offline", "server_offline", "timeout"]);
 const NOT_SAVED = "This page is not saved on this device. It opens when the connection is back.";
+const WAITING = "On this device · goes out when the connection is back";
+const WAITING_UNKEPT = "Goes out when the connection is back"; // the device keeps nothing
+// Refusals of a Send that sending again cannot change: only discarding it can.
+const INVALID = new Set(["table_policy", "bad_params", "no_upload"]);
 const PREFIX = "aegis.md.";
 const LOCK_WAIT_MS = 1000; // a reloaded tab's old document may still be letting go
 const READ_WAIT_MS = 4000; // then a page the device holds opens without the answer
-const models = new Map(); // page -> {opening, model}
+const models = new Map(); // page -> {opening, model, carded}
+let round = Promise.resolve(); // the flushQueues under way, or the last one
 let call = async () => {};
 let changed = () => {};
 let moved = null; // the takeover of the older queue, once per page load
@@ -37,19 +46,27 @@ export function setupQueues(opts) {
 }
 
 export function openQueue(key, id) {
-  const page = pageOf(key, id);
-  let entry = models.get(page);
-  if (!entry) {
-    models.set(page, (entry = {}));
-    entry.opening = open(key, id).then(
-      (model) => (entry.model = model),
-      (error) => {
-        models.delete(page);
-        throw error;
-      },
-    );
-  }
+  const entry = models.get(pageOf(key, id)) ?? register(key, id, () => claim(key, id));
+  entry.carded = true;
   return entry.opening;
+}
+
+// This tab's one model of the page, on the row `claimRow` answers.
+function register(key, id, claimRow) {
+  const page = pageOf(key, id);
+  const entry = { carded: false };
+  models.set(page, entry);
+  entry.opening = open(key, id, claimRow).then(
+    (model) => {
+      if (!model && models.get(page) === entry) models.delete(page);
+      return (entry.model = model);
+    },
+    (error) => {
+      if (models.get(page) === entry) models.delete(page);
+      throw error;
+    },
+  );
+  return entry;
 }
 
 // Forget the model, so the next open reads again, and let another owner have
@@ -60,15 +77,81 @@ export function closeQueue(model) {
   model.release();
 }
 
-// The server answers again for the sessions `own` accepts: the queues this tab
-// holds open go out, and their copies are checked against it.
-export async function flushQueues(own = () => true) {
+// The server answers again for the sessions `own(key)` accepts: every queue
+// they have on this device goes out. Answers {sent, asks}: the Sends accepted
+// with no card to show it, and the queues that newly need the person. Rounds
+// run one after another, since each names its own server.
+export function flushQueues(own = () => true) {
+  const next = round.then(() => sweep(own));
+  round = next.catch(() => {});
+  return next;
+}
+
+async function sweep(own) {
+  const report = { sent: [], asks: [] };
+  await (moved ??= takeOver());
+  // First the queues this tab holds open, and their copies.
   await Promise.all(
     [...models.values()].map(async ({ opening }) => {
-      const model = await opening.catch(() => null);
-      if (model && own(model.key)) await model.reached();
+      const model = await opening.catch(() => null); // null: no row to send
+      if (!model || !own(model.key)) return;
+      const before = { why: model.why, sends: model.sends };
+      await model.reached();
+      if (!model.onScreen()) tell(report, model, before);
     }),
   );
+  for (const row of await mdQueueAll()) {
+    // Without Web Locks nothing else says this tab's own rows are taken.
+    const mine = [...models.values()].some((e) => e.model?.qid === row.qid);
+    if (own(row.key) && !mine) await flushRow(row, report);
+  }
+  return report;
+}
+
+// What `model` did since `before` that no card says.
+function tell(report, model, before, asks = true) {
+  const { qid, key, id, why } = model;
+  const title = model.title || "A page";
+  if (model.sends > before.sends) report.sent.push({ title });
+  if (asks && why && why !== before.why) report.asks.push({ qid, key, id, title, why });
+}
+
+// One row nothing holds, sent through a model with no card. A card that opens
+// the page meanwhile shares that model, which then stays open. The page's slot
+// is taken before the row, so no card can look for the row in between.
+async function flushRow({ key, id, qid }, report) {
+  const page = pageOf(key, id);
+  await models.get(page)?.opening.catch(() => {}); // a card's claim comes first
+  if (models.get(page)?.model?.qid === qid) return;
+  let held = null;
+  let shared = null;
+  let model;
+  const take = async () => (held = await takeRow(key, id, qid, { ifAvailable: true }));
+  try {
+    if (models.has(page)) model = await open(key, id, take);
+    else {
+      shared = register(key, id, async () => (await take()) ?? (shared.carded ? claim(key, id) : null));
+      model = await shared.opening;
+    }
+  } catch (error) {
+    // The page cannot be read any more: the row stays, and says why.
+    const row = held?.row;
+    if (row && !UNREACHED.has(error.code) && row.why !== "refused" && (await mdQueueMark(row.qid, "refused"))) {
+      changed();
+      report.asks.push({ qid: row.qid, key, id, title: row.title || "A page", why: "refused" });
+    }
+    return;
+  }
+  if (!model) return; // another owner has the row
+  await model.flush();
+  // A card on screen with nothing queued takes a row that asks, and shows it.
+  const card = models.get(page)?.model;
+  const stuck = model.conflict || model.invalid || model.error;
+  const takes = stuck && card && card !== model && card.onScreen() && !card.draft.pending.length;
+  if (!model.onScreen()) tell(report, model, { why: held?.row.why ?? "", sends: 0 }, !takes);
+  await model.settled();
+  if (!shared?.carded) closeQueue(model);
+  if (takes) card.reload();
 }
 
 // `promise`, or a "timeout" rejection once `ms` have gone by.
@@ -82,35 +165,43 @@ function within(promise, ms) {
 
 // Resolves with the release of the lock aegis.md.<qid>, held until it is
 // called, or with null when another owner keeps it.
-function hold(qid) {
+function hold(qid, options) {
   return new Promise((resolve) => {
     navigator.locks
       // The lock lasts while the callback's promise is pending: its resolver is
       // the release.
-      .request(PREFIX + qid, { signal: AbortSignal.timeout(LOCK_WAIT_MS) }, () => new Promise(resolve))
+      .request(PREFIX + qid, options, (lock) => (lock ? new Promise(resolve) : resolve(null)))
       .catch(() => resolve(null));
   });
 }
 
-// The page's oldest row this tab can own, or a new name for one. Without Web
-// Locks (plain http) owning a row is renaming it: a live tab that had it writes
-// a row of its own next time, and overwrites nothing.
+// Own the row `qid`: {qid, row, release}, or null when it is another owner's or
+// gone. Without Web Locks (plain http) owning a row is renaming it: a live tab
+// that had it writes a row of its own next time, and overwrites nothing.
+async function takeRow(key, id, qid, options) {
+  if (!navigator.locks) {
+    const row = await mdQueueTake(qid, uuid());
+    return row && { qid: row.qid, row, release: () => {} };
+  }
+  const release = await hold(qid, options);
+  if (!release) return null;
+  // Read again: its last owner may have sent or changed it meanwhile.
+  const row = (await mdQueueFor(key, id)).find((r) => r.qid === qid);
+  if (row) return { qid, row, release };
+  release();
+  return null;
+}
+
+const patient = () => ({ signal: AbortSignal.timeout(LOCK_WAIT_MS) });
+
+// The page's oldest row this tab can own, or a new name for one.
 async function claim(key, id) {
   for (const { qid } of await mdQueueFor(key, id)) {
-    if (!navigator.locks) {
-      const row = await mdQueueTake(qid, uuid());
-      if (row) return { qid: row.qid, row, release: () => {} };
-      continue;
-    }
-    const release = await hold(qid);
-    if (!release) continue;
-    // Read again: its last owner may have sent or changed it meanwhile.
-    const row = (await mdQueueFor(key, id)).find((r) => r.qid === qid);
-    if (row) return { qid, row, release };
-    release();
+    const held = await takeRow(key, id, qid, patient());
+    if (held) return held;
   }
   const qid = uuid();
-  return { qid, row: null, release: (navigator.locks && (await hold(qid))) || (() => {}) };
+  return { qid, row: null, release: (navigator.locks && (await hold(qid, patient()))) || (() => {}) };
 }
 
 // Builds before this one kept each queue in its tab's sessionStorage, under
@@ -127,11 +218,13 @@ async function takeOver() {
 }
 
 // Never advance the base of an unacknowledged draft on reload.
-async function open(key, id) {
+async function open(key, id, claimRow) {
   await (moved ??= takeOver());
   // Own the row before reading the page: its last owner may still be sending
   // from it, and a draft built on an older read would conflict with that.
-  const { qid, row, release } = await claim(key, id);
+  const held = await claimRow();
+  if (!held) return null;
+  const { qid, row, release } = held;
   // A queue the device refused to take over is still in the tab.
   let tabCopy = row ? null : PREFIX + key + "." + id;
   const local = row ? row.draft : JSON.parse(sessionStorage.getItem(tabCopy));
@@ -179,6 +272,11 @@ async function open(key, id) {
     memory: false, // the device refused to store the queue
     copy: !remote, // opened from the device, not yet checked against the server
     behind: false, // the server holds something newer than this copy
+    waiting: false, // the last call did not reach the server
+    why: row?.why ?? "", // what keeps the queue here: conflict, invalid, refused
+    sends: 0, // Sends the server accepted through this model
+    onScreen: () => false,
+    reload: () => {}, // mount the card again, to take another row
     update: () => {},
     enqueue,
     flush,
@@ -186,6 +284,7 @@ async function open(key, id) {
     cancel,
     drop,
     reached,
+    settled: () => written,
     release,
   };
   // What the device opens this page from next time, with no connection.
@@ -210,7 +309,8 @@ async function open(key, id) {
   // The store runs writes in the order they are asked for.
   function persist() {
     if (draft.pending.length)
-      written = mdQueuePut({ qid, key, id, title: model.title, draft, why: "" }).then(stored);
+      // What else the row holds is kept: it is not this queue's to drop.
+      written = mdQueuePut({ ...row, qid, key, id, title: model.title, draft, why: model.why }).then(stored);
     else {
       forgetTabCopy();
       written = mdQueueDrop(qid);
@@ -249,12 +349,14 @@ async function open(key, id) {
     if (!draft.pending[0].files && !same(original, draft.confirmed.files))
       draft.pending.unshift({ files: original });
     model.conflict = null;
+    model.why = "";
     resume();
   }
   function cancel() {
     if (busy || !model.invalid) return;
     draft.pending.shift();
     model.invalid = false;
+    model.why = "";
     resume();
   }
   // The person gave up these answers.
@@ -293,8 +395,14 @@ async function open(key, id) {
     if (!busy && !model.conflict && !model.error && !model.invalid) flying = drain();
     return flying;
   }
+  // The queue stays, and its row says why.
+  function stays(why) {
+    model.why = why;
+    persist();
+  }
   async function drain() {
     busy = true;
+    model.waiting = false;
     let accepted = false;
     const ask = (op, params) => call(key, op, { ...params, artifact_id: id });
     try {
@@ -307,12 +415,15 @@ async function open(key, id) {
             same(item.snapshot.files, draft.confirmed.files);
           if (!reconciled && !same(item.snapshot, draft.confirmed)) {
             model.invalid = true;
+            stays("invalid");
             status("Content changed. Discard this request and send again.");
             return;
           }
           await written; // the nonce is on the device before it leaves
           await ask("markdown.send", { ...base, nonce: item.nonce, attachments: item.attachments });
           draft.pending.shift();
+          model.why = "";
+          model.sends++;
           persist();
           accepted = true;
           continue;
@@ -336,6 +447,7 @@ async function open(key, id) {
             : remote.revision === base.revision && same(item.value, remote.state);
           if (!landed) {
             model.conflict = remote;
+            stays("conflict");
             status("Conflict");
             return;
           }
@@ -363,17 +475,25 @@ async function open(key, id) {
         draft.pending.shift();
         if (!draft.pending.some((x) => "value" in x)) draft.state = saved.state;
         if (!item.files) model.notify?.(saved.state);
+        model.why = "";
         persist();
       }
       keepCopy({ ...draft.confirmed.files, revision: draft.revision, version: draft.version, state: draft.confirmed.state });
       status(accepted ? "Accepted" : "Saved r" + draft.revision);
     } catch (error) {
-      if (draft.pending[0]?.nonce && ["table_policy", "bad_params"].includes(error.code)) {
+      if (UNREACHED.has(error.code)) {
+        model.waiting = true;
+        status(model.memory ? WAITING_UNKEPT : WAITING);
+        return;
+      }
+      if (draft.pending[0]?.nonce && INVALID.has(error.code)) {
         model.invalid = true;
+        stays("invalid");
         status(error.message + " Discard this request, correct the data and send again.");
         return;
       }
       model.error = error;
+      stays("refused");
       status((draft.pending[0]?.nonce ? "Send failed: " : "Save failed: ") + error.message);
     } finally {
       busy = false;

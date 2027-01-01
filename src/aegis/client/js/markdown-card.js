@@ -212,6 +212,8 @@ export async function mountMarkdown(stage, key, id, upload) {
     }));
   };
   model.follow = published;
+  model.reload = refresh;
+  model.onScreen = () => stage.isConnected && stage.checkVisibility();
   model.update();
   show(model.mode || "Interactive", model.file);
   published();
