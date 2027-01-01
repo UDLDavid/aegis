@@ -4,9 +4,11 @@ in the page with or without a connection (#1312, part 2)."""
 import hashlib
 import json
 import re
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect
 
 from .test_artifact_assets import VIDEO, clip
@@ -819,3 +821,106 @@ def test_a_new_version_downloads_only_what_changed(server, page):  # noqa: F811
         % STORE
     )
     assert stored == sorted(hashlib.sha256(clip(n)).hexdigest() for n in (2, 3))
+
+
+class Deaf:
+    """A socket that can stop bringing anything from the server, so its tab
+    goes on showing the version it has."""
+
+    def __init__(self, pg):
+        self.deaf = False
+        pg.route_web_socket("**/ws", self.route)
+
+    def route(self, ws):
+        upstream = ws.connect_to_server()
+        upstream.on_message(lambda raw: self.deaf or ws.send(raw))
+
+
+class Gate:
+    """Hold the requests for sent files until open()."""
+
+    def __init__(self, context):
+        self.held, self.names, self.shut = [], [], True
+        context.route("**/files/**", self.route)
+
+    def route(self, route):
+        self.names.append(route.request.url.rsplit("/", 1)[1])
+        self.held.append(route) if self.shut else route.continue_()
+
+    def open(self):
+        self.shut = False
+        for route in self.held:
+            with suppress(PlaywrightError):  # its tab gave the request up
+                route.continue_()
+
+
+def republish(pg, srv, aid, md, clips: dict[str, bytes], turn=3) -> None:
+    """The agent publishes r2 of the page: `clips` added to its folder, `md`
+    its text."""
+    source = next(srv.root.rglob("artifact.md"))
+    for name, data in clips.items():
+        (source.parent / "assets" / name).write_bytes(data)
+    source.write_text(md)
+    tool(pg, "update", turn, id=aid, revision=1)
+
+
+def stored(pg) -> list[str]:
+    """The fingerprints of the clips this device stores."""
+    return pg.evaluate(
+        """async () => {
+          const s = await %s;
+          const rows = await s.mdMediaAll();
+          const clips = await Promise.all(rows.map((r) => s.mdClipsFor(r.key, r.id)));
+          return clips.flat().map((c) => c.sha256).sort();
+        }"""
+        % STORE
+    )
+
+
+def shas(*data: bytes) -> list[str]:
+    return sorted(hashlib.sha256(d).hexdigest() for d in data)
+
+
+def test_a_clip_a_newer_version_dropped_does_not_hold_the_download(server, browser):  # noqa: F811
+    """One tab downloads r1 and holds the page's download; another opens r2,
+    which no longer names one of its clips."""
+    context = browser.new_context()
+    gate = Gate(context)
+    first = context.new_page()
+    wire = Deaf(first)
+    aid = media(first, server, {"a.mp4": clip(1), "b.mp4": clip(2)}, css=CLIP_CSS)
+    waits(first, lambda: len(gate.held) == 2)
+    wire.deaf = True  # it never hears of r2
+    second = context.new_page()
+    second.goto(first.url)
+    expect(second.locator(LINE)).to_contain_text("Media: 0 of 2", timeout=10_000)
+    republish(second, server, aid, videos("a.mp4", "c.mp4"), {"c.mp4": clip(3)})
+    expect(second.locator(STATUS)).to_contain_text("Saved r2", timeout=10_000)
+    gate.open()
+    expect(second.locator(LINE)).to_contain_text(ON_DEVICE, timeout=15_000)
+    assert stored(second) == shas(clip(1), clip(3))
+    first.wait_for_timeout(1500)
+    assert gate.names.count("b.mp4") == 1
+    context.close()
+
+
+def test_a_clip_whose_page_was_forgotten_is_fetched_once(server, browser):  # noqa: F811
+    context = browser.new_context()
+    gate = Gate(context)
+    pg = context.new_page()
+    media(pg, server, {"a.mp4": clip(1)}, css=CLIP_CSS)
+    waits(pg, lambda: len(gate.held) == 1)
+    # Another tab takes the page's row away while its clip is on the way.
+    pg.evaluate(
+        """async () => {
+          const s = await %s;
+          const [row] = await s.mdMediaAll();
+          await s.mdMediaDrop(row.key, row.id, null);
+        }"""
+        % STORE
+    )
+    gate.open()
+    pg.wait_for_timeout(2000)
+    assert gate.names == ["a.mp4"]
+    assert stored(pg) == []
+    context.close()

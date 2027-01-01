@@ -13,6 +13,10 @@
 // person asks. On a device that will not store them, only the clips the frame
 // asks for are downloaded, and are held in memory.
 //
+// Another tab can hold a newer list of the page, or have forgotten the page: a
+// clip that arrives and is no longer asked for is left out until the row is
+// read again, and the round ends, which frees the lock for the tab that knows.
+//
 // A download with no byte for 30 s is given up. A clip that did not arrive
 // waits for the next round: at once when the server is heard again
 // (resumeMedia), else 15 s later while it is reachable. One the server answers
@@ -94,6 +98,8 @@ class Media {
   #gone = new Set(); // deleted, until the person asks for them
   #lost = new Set(); // the server answered 404
   #failed = new Set(); // did not arrive whole: waits for the next round
+  #unwanted = new Set(); // not in the page's row any more: a newer list's tab knows
+  #round = { over: false }; // of the download under way
   #retry = 0; // the timer of that round
   #damaged = new Map(); // fingerprint -> times it arrived damaged
   #cooling = new Map(); // fingerprint -> the timer of its wait
@@ -135,9 +141,13 @@ class Media {
   }
 
   get status() {
-    const out = { state: "ready", done: 0, total: this.#files.length, bytes: 0, of: 0, held: 0, failed: [...this.#broken] };
+    const out = { state: "ready", done: 0, total: 0, bytes: 0, of: 0, held: 0, failed: [...this.#broken] };
     let left = 0, lost = 0, failed = 0, damaged = 0;
-    for (const { sha256: sha, size, url } of this.#files) {
+    const files = this.#files.filter(
+      ({ sha256: sha }) => !this.#unwanted.has(sha) || this.#held.has(sha) || this.#memory.has(sha),
+    );
+    out.total = files.length;
+    for (const { sha256: sha, size, url } of files) {
       out.of += size;
       if (this.#held.has(sha) || this.#memory.has(sha)) {
         out.done++;
@@ -193,6 +203,7 @@ class Media {
   async again() {
     await mdMediaAgain(this.key, this.id);
     this.#gone.clear();
+    this.#unwanted.clear();
     this.#failed.clear();
     this.#pardon();
     this.why = "";
@@ -290,6 +301,7 @@ class Media {
     const row = await mdMediaOpen(this.key, this.id, { title: this.title, want });
     if (!row) this.#keeps = false;
     else {
+      this.#unwanted = new Set(want.filter((sha) => !row.want.includes(sha)));
       this.#gone = new Set(row.gone);
       this.why = row.why;
     }
@@ -320,7 +332,8 @@ class Media {
       this.#held.delete(sha); // another tab deleted it
     }
     const file = this.#files.find((f) => f.sha256 === sha);
-    if (!file?.url || this.#lost.has(sha) || this.#givenUp(sha)) return this.#give(sha, null);
+    if (!file?.url || this.#unwanted.has(sha) || this.#lost.has(sha) || this.#givenUp(sha))
+      return this.#give(sha, null);
     if (this.#gone.has(sha)) return;
     this.#urgent.push(sha);
     this.#tell({ want: sha });
@@ -329,6 +342,7 @@ class Media {
 
   #needs({ sha256: sha, url }) {
     return Boolean(url) && !this.#held.has(sha) && !this.#memory.has(sha) && !this.#gone.has(sha) &&
+      !this.#unwanted.has(sha) &&
       !this.#lost.has(sha) && !this.#failed.has(sha) && !this.#partial.has(sha) &&
       !this.#cooling.has(sha) && !this.#givenUp(sha) &&
       (this.#keeps || this.#waiters.has(sha));
@@ -345,13 +359,14 @@ class Media {
 
   #pump() {
     if (this.#pumping || !this.#files.some((file) => this.#needs(file))) return;
-    const lanes = async () => {
-      for (let file; (file = this.#next()); ) await this.#fetch(file);
+    const lane = async (round) => {
+      for (let file; !round.over && (file = this.#next()); ) await this.#fetch(file);
     };
     const run = async () => {
+      const round = (this.#round = { over: false });
       if (this.#keeps) await this.#list(); // the tab before this one stored some
       this.#changed();
-      await Promise.all(Array.from({ length: LANES }, lanes));
+      await Promise.all(Array.from({ length: LANES }, () => lane(round)));
     };
     const alone = this.#keeps && navigator.locks;
     this.#pumping = (alone ? navigator.locks.request("aegis.media." + this.page, run) : run())
@@ -404,7 +419,7 @@ class Media {
       if (blob.size !== size || (await sha256(blob)) !== sha) throw new Damaged(`${name} did not arrive whole`);
       await this.#store(file, blob);
     } catch (error) {
-      if (this.#gone.has(sha)) return;
+      if (this.#gone.has(sha) || part.stop.signal.reason === "yield") return;
       if (error instanceof Damaged) this.#strike(sha);
       else this.#failed.add(sha);
     } finally {
@@ -414,10 +429,19 @@ class Media {
     }
   }
 
+  // The page moved on under this list: `sha` is not asked for again, and what
+  // else is on its way is dropped, so the lock goes to the next tab.
+  #yield(sha) {
+    this.#unwanted.add(sha);
+    this.#give(sha, null);
+    this.#round.over = true;
+    for (const { stop } of this.#partial.values()) stop.abort("yield");
+  }
+
   async #store({ sha256: sha, name, size }, blob) {
     if (this.#keeps) {
       const answer = await mdClipPut(this.key, this.id, { sha256: sha, name, size, blob });
-      if (answer === "unwanted") return;
+      if (answer === "unwanted") return this.#yield(sha);
       if (answer === "kept") {
         this.#held.add(sha);
         this.#tell({ stored: sha });
