@@ -399,3 +399,64 @@ async def test_a_page_ended_while_its_files_are_copied(world, monkeypatch, how):
         await publishing
     assert err.value.code == "not_live"
     assert stored(world) <= before
+
+
+def still_written(monkeypatch, extra: int) -> None:
+    """Every file grows by ``extra`` bytes right after its size is checked, as
+    one ffmpeg is still writing does."""
+    from aegis import artifact_assets
+
+    real = artifact_assets._checked
+
+    def grows(directory, name):
+        size = real(directory, name)
+        with (directory / name).open("ab") as f:
+            f.write(bytes(extra))
+        return size
+
+    monkeypatch.setattr(artifact_assets, "_checked", grows)
+
+
+@pytest.mark.parametrize("reused", [False, True])
+async def test_the_listed_size_is_that_of_the_copy(world, monkeypatch, reused):  # noqa: F811
+    a, made = await new_page(world)
+    write(made, page("a.mp4"), a=clip(1))
+    if reused:  # the copy of the grown content is already there
+        write(made, page("a.mp4"), a=clip(1) + bytes(7))
+        ok(await turn(a, mcp("artifact_send", id=made["id"], revision=0)))
+        write(made, page("a.mp4"), a=clip(1))
+    still_written(monkeypatch, 7)
+    op = "artifact_update" if reused else "artifact_send"
+    sent = ok(await turn(a, mcp(op, id=made["id"], revision=int(reused))))
+    (listed,) = (await caller(world, a, made)("markdown.read"))["assets"]
+    served = (await get(world, listed["url"])).content
+    assert listed["size"] == len(served) == len(clip(1)) + 7
+    assert listed["sha256"] == hashlib.sha256(served).hexdigest()
+    assert sent["assets"]["bytes"] == len(served)
+
+
+@pytest.mark.parametrize(
+    "limit,names,code",
+    [
+        ("MAX_FILE", ["a"], "asset_too_large"),
+        ("MAX_PAGE", ["a", "b"], "assets_too_large"),
+    ],
+)
+async def test_a_file_that_grows_past_a_limit_is_refused(
+    world,  # noqa: F811
+    monkeypatch,
+    limit,
+    names,
+    code,
+):
+    from aegis import artifact_assets
+
+    a, made = await new_page(world)
+    files = {name: clip(i) for i, name in enumerate(names)}
+    write(made, page(*[f"{name}.mp4" for name in names]), **files)
+    monkeypatch.setattr(artifact_assets, limit, sum(map(len, files.values())))
+    still_written(monkeypatch, 7)
+    before = stored(world)
+    answer = await turn(a, mcp("artifact_send", id=made["id"], revision=0))
+    assert code in answer
+    assert stored(world) == before and arts(a) == []

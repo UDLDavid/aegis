@@ -132,20 +132,39 @@ def _checked(directory: Path, name: str) -> int:
     if not path.is_file():
         raise OpError("bad_asset", f"{name} is not a regular file")
     size = path.stat().st_size
+    _fits(name, size)
+    return size
+
+
+def _fits(name: str, size: int) -> None:
     if size > MAX_FILE:
         raise OpError(
             "asset_too_large",
             f"{name} is {size} bytes; the limit is {MAX_FILE // MB} MB per file",
         )
-    return size
 
 
-def _sha256(path: Path) -> str:
+def _page_fits(name: str, total: int) -> None:
+    if total > MAX_PAGE:
+        raise OpError(
+            "assets_too_large",
+            f"{name} takes the page to {total} bytes; "
+            f"the limit is {MAX_PAGE // MB} MB per page",
+        )
+
+
+def _digest(path: Path) -> tuple[str, int]:
+    """The SHA-256 of a file and the bytes it was taken over. Reading stops
+    past ``MAX_FILE``, so a file that keeps growing ends too."""
+    digest, size = hashlib.sha256(), 0
     try:
         with path.open("rb") as f:
-            return hashlib.file_digest(f, "sha256").hexdigest()
+            while size <= MAX_FILE and (block := f.read(MB)):
+                digest.update(block)
+                size += len(block)
     except OSError as e:
         raise OpError("unreadable", f"cannot read {path.name}: {e}") from e
+    return digest.hexdigest(), size
 
 
 def _published(database: Path) -> list[tuple]:
@@ -176,21 +195,16 @@ def prepare(session, a, md: str, js: str) -> Prepared:
     names += [n for n in present if n in js and n not in names]
     out = Prepared(unused=[n for n in present if n not in names])
 
-    total, sizes = 0, {}
+    # A first look at the sizes, so that a page over a limit is not even read.
+    total = 0
     for position, name in enumerate(names, 1):
         if position > MAX_FILES:
             raise OpError(
                 "too_many_assets",
                 f"{name} is file {position}; a page holds at most {MAX_FILES} files",
             )
-        sizes[name] = _checked(directory, name)
-        total += sizes[name]
-        if total > MAX_PAGE:
-            raise OpError(
-                "assets_too_large",
-                f"{name} takes the page to {total} bytes; "
-                f"the limit is {MAX_PAGE // MB} MB per page",
-            )
+        total += _checked(directory, name)
+        _page_fits(name, total)
 
     published = _published(path_for(session, a))
     contents: dict[str, set[str]] = {}
@@ -198,9 +212,15 @@ def prepare(session, a, md: str, js: str) -> Prepared:
     for name, sha256, file_id, stored in published:
         contents.setdefault(name, set()).add(sha256)
         copies[sha256] = (file_id, stored)
-    digests = {}
+    # A file still being written may have grown since: what is recorded, and
+    # held to the limits, is the size of the bytes hashed, which the copy must
+    # match.
+    digests, sizes, total = {}, {}, 0
     for name in names:
-        digests[name] = _sha256(directory / name)
+        digests[name], sizes[name] = _digest(directory / name)
+        _fits(name, sizes[name])
+        total += sizes[name]
+        _page_fits(name, total)
         if name in contents and digests[name] not in contents[name]:
             raise OpError(
                 "asset_changed",
@@ -222,7 +242,7 @@ def prepare(session, a, md: str, js: str) -> Prepared:
                 copy = copies[sha256] = (rec["file_id"], rec["name"])
                 # What is served is the copy: a file still being written would
                 # give devices bytes they can never accept.
-                if _sha256(root / "files" / copy[0] / copy[1]) != sha256:
+                if _digest(root / "files" / copy[0] / copy[1])[0] != sha256:
                     raise OpError("asset_changed", f"{name} changed while it was read")
             out.rows.append(
                 dict(
