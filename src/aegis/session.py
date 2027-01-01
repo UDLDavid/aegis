@@ -1448,6 +1448,9 @@ class Session:
         try:
             await self._proc.send(text)
         except Exception as e:
+            if canvas_nonce:
+                # The nonce is no receipt now: sending it again delivers it.
+                self._record({"kind": "send_failed", "canvas_nonce": canvas_nonce})
             self._on_error(f"the message did not reach the agent: {e}", True, text)
             raise
 

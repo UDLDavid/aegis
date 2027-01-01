@@ -76,6 +76,53 @@ async def test_a_save_sent_again_gets_the_same_answer(world):  # noqa: F811
     assert (await call("markdown.save", **save))["error"] == "conflict"
 
 
+@pytest.mark.parametrize("op", ["session.send", "markdown.send"])
+async def test_a_delivery_that_failed_is_delivered_when_sent_again(world, op):  # noqa: F811
+    # The agent's pipe broke after the send was recorded. The press hears it
+    # failed, and the next one, with the same nonce, must reach the agent: a
+    # success without delivery makes the browser delete the answers.
+    from uuid import uuid4
+    from aegis.ops import OpError
+
+    a = await world.spawn()
+    draft = ok(await turn(a, mcp("artifact_create", title="Test", format="markdown")))
+    aid = draft["id"]
+    ok(await turn(a, mcp("artifact_send", id=aid, revision=0)))
+    nonce = str(uuid4())
+    if op == "session.send":  # what "Send as message" calls
+        params = dict(log_id=a.log_id, text="qty: 4", nonce=nonce, canvas=True)
+    else:
+        params = dict(
+            log_id=a.log_id,
+            artifact_id=aid,
+            revision=1,
+            version=0,
+            nonce=nonce,
+            attachments=[],
+        )
+
+    def press():
+        return world.app.registry.call(op, params, Caller("user"))
+
+    send, tried, heard = a._proc.send, [], []
+
+    async def broken_once(text):
+        tried.append(text)
+        if len(tried) == 1:
+            raise BrokenPipeError("gone")
+        heard.append(text)
+        await send(text)
+
+    a._proc.send = broken_once
+    with pytest.raises(OpError) as err:
+        await press()
+    assert err.value.code == "session_dead"
+    await press()
+    assert len(heard) == 1
+    await press()  # and once it arrived, it is not delivered again
+    assert len(heard) == 1
+
+
 def test_unpublished_write_is_invisible(tmp_path):
     from aegis.markdown_artifacts import database
 
