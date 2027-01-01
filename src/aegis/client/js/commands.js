@@ -330,13 +330,16 @@ export class CommandMenu {
   }
 
   async openOverlay(prefix = "/") {
-    const f = this.field;
-    if (!this.overlay) this.back = f && f.getRootNode().activeElement === f ? [f.selectionStart, f.selectionEnd, f.selectionDirection] : null;
     this.overlay = true;
     this.showLine(true);
     document.addEventListener("pointerdown", this.outside, true);
     this.filter.value = prefix;
-    if (await this.show()) this.filter.focus();
+    // No catalog: load() said why. A close meanwhile has already closed.
+    if (!(await this.show())) return void (this.catalog || this.close());
+    // Read only now: the box may have been typed in while the catalog loaded.
+    const f = this.field;
+    if (f && f.getRootNode().activeElement === f) this.back = [f.selectionStart, f.selectionEnd, f.selectionDirection];
+    this.filter.focus();
   }
 
   close() {
