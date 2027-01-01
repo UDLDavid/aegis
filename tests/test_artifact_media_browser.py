@@ -976,7 +976,8 @@ def test_clips_give_way_to_an_answer(server, page, kind):  # noqa: F811
     }[kind]
     got = store(
         page,
-        NOISE + FILLED
+        NOISE
+        + FILLED
         + """
       await %s;
       const out = await left();
@@ -1001,7 +1002,8 @@ def test_a_write_that_had_to_wait_does_not_undo_a_later_one(server, page):  # no
     home(page, server)
     got = store(
         page,
-        NOISE + FILLED
+        NOISE
+        + FILLED
         + """
       const first = s.mdQueuePut({ qid: 'q1', key: 'k', id: 'z', draft: { pending: [answers] }, why: '' });
       const dropped = s.mdQueueDrop('q1');
