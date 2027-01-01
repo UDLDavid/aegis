@@ -49,7 +49,7 @@ h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:1.8rem;border-bottom:1px soli
 <h2>3. Sin conexión y respuestas</h2>
 <ul>
 <li>La app guarda en el móvil la página (texto, estilo, código, respuestas) y abre desde ahí cuando no hay red.</li>
-<li>La cola de respuestas pendientes pasa de <code>sessionStorage</code> al almacenamiento permanente del móvil, y se envía sola al volver la red, sin pulsar «Retry». Los conflictos se siguen preguntando.</li>
+<li>La cola de respuestas pendientes pasa de <code>sessionStorage</code> al almacenamiento permanente del móvil, y se envía sola al volver la red, con aegis abierto (en cualquier pantalla; con la app cerrada sale al abrirla), sin pulsar «Retry». Los conflictos se siguen preguntando.</li>
 <li>«Send to Agent» sin red queda en cola y sale al volver.</li>
 </ul>
 <h2>4. Limpieza</h2>
@@ -61,6 +61,17 @@ h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:1.8rem;border-bottom:1px soli
 <li>Si el móvil no deja guardar (lleno o modo privado), la tarjeta lo dice y la página funciona con conexión. La app pide almacenamiento persistente para que el sistema no lo borre por su cuenta.</li>
 </ul>
 <p><b>Ojo:</b> un envío a mitad de la revisión también borra los clips; habrá que descargarlos otra vez con conexión.</p>
+
+<h2>Casos difíciles (decisiones mías, revísalas)</h2>
+<ul>
+<li><b>La página se cerró o la sesión se archivó antes de poder enviar:</b> las respuestas no se tiran. La tarjeta las muestra con «Copiar», «Enviar como mensaje» y «Descartar».</li>
+<li><b>La sesión del navegador caduca:</b> las respuestas sin enviar se conservan en el móvil (los vídeos no) y reaparecen al volver a entrar. Es una excepción a la regla actual de vaciar el dispositivo al salir.</li>
+<li><b>El agente publica otra versión con más o menos clips:</b> las respuestas se conservan. Cambiar el contenido de un clip exige darle un nombre nuevo.</li>
+<li><b>Clips borrados:</b> no se vuelven a descargar solos; se piden con «Descargar de nuevo».</li>
+<li><b>Servidor:</b> los archivos de una página se borran al cerrarla o archivar la sesión. La limpieza «al arrancar» es la de la app del móvil, no la del servidor.</li>
+<li><b>Móvil de referencia:</b> Chrome en Android (es el que tiene las notificaciones activadas).</li>
+<li><b>Relación con #1311:</b> se construye encima. La base de datos del móvil pasa a la versión siguiente y crea todos los almacenes que falten.</li>
+</ul>
 
 <h2>Entrega</h2>
 <ol>
