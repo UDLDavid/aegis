@@ -62,6 +62,11 @@
 
 ---
 
+## Where this plan departs from the spec
+
+- **Known limit: browsers without Web Locks** (aegis served over plain http). A tab cannot tell whether another tab that holds a queue is still open, so it takes the row under a new name and the first tab, if it is live, keeps its own copy in memory. The two can then send the same unsent answers: the second finds them already saved, or, if the first went on answering, asks about a conflict with the person's own newer answer. Nothing is overwritten without asking, and a Send keeps its nonce, so it is delivered once. Not fixed in part 1.
+- **`markdown.save` answers a replay** (review of Tasks 1-2). The same person's save, sent again on the same base while nothing has followed it, gets the first answer back, `reconciled` included, instead of a conflict. Only the server knows that a table half way through a repair (no answers yet) still authorizes a queued Send. The client keeps its own check for linked servers on an older build, and counts a save as done only when it is exactly its own publish.
+
 ### Task 1: The device store holds page copies and queues
 
 **Files:**
