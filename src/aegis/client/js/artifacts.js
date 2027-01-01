@@ -25,7 +25,7 @@
 import { canvasOf, setupCanvas } from "./canvas-doc.js";
 import { stageFile } from "./attach.js";
 import { pageStateAll, pageStateDrop, pageStatePut } from "./devicestore.js";
-import { setupQueues } from "./markdown-queue.js";
+import { UNREACHED, flushQueues, setupQueues } from "./markdown-queue.js";
 import { icon } from "./glyphs.js";
 
 const VARS = ["--bg", "--ink", "--accent", "--accent-soft", "--on-accent", "--surface", "--raised",
@@ -52,8 +52,6 @@ function inOrder(id, fn) {
   return next;
 }
 
-// Codes that mean the server was out of reach, not that it refused the state.
-const UNREACHED = new Set(["offline", "server_offline", "timeout"]);
 const unsent = new Map(); // artifact id -> {key, state, n, kept}: the page's latest state the server lacks
 let saves = 0;
 // The records an earlier page left on the device, kept until they are sent.
@@ -454,12 +452,30 @@ function showRefused(frame, refused) {
 // entries.js asks, through a DOM event, for a state push on a frame it kept.
 document.addEventListener("aegis:state", (ev) => notify(ev.target, "aegis/state", { state: ev.detail }));
 
-export function markdownStage(stage, id) {
-  const key = keyNow();
+// Markdown cards that could not open: no connection, and no copy here.
+const stranded = new Map(); // stage -> {id, key}
+
+export function markdownStage(stage, id, key = keyNow()) {
   import("./markdown-card.js")
     .then(({mountMarkdown}) => mountMarkdown(stage, key, id,
       file => stageFile((op, params) => call(op, params, key), waitOnline, file, file.name)))
-    .catch(error => { stage.textContent = error.message; });
+    .catch(error => {
+      stage.textContent = error.message;
+      if (UNREACHED.has(error.code)) stranded.set(stage, { id, key });
+    });
+}
+
+// As flushPages, for Markdown pages: the sessions `own` accepts are reachable,
+// so cards that could not open try again and what is queued goes out.
+export async function flushMarkdown(own = () => true) {
+  for (const [stage, { id, key }] of [...stranded]) {
+    if (!own(key)) continue;
+    stranded.delete(stage);
+    if (!stage.isConnected) continue;
+    stage.replaceChildren();
+    markdownStage(stage, id, key);
+  }
+  await flushQueues(own);
 }
 
 // Ended documents have no executable bridge or editor. Keep the saved

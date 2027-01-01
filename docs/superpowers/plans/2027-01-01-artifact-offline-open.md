@@ -243,7 +243,7 @@ Expected: PASS. `grep -n sessionStorage src/aegis/client/js/markdown-*.js` finds
   - `Model.copy: boolean` (opened from the device, not yet checked against the server), `Model.behind: boolean` (the server holds something newer), `Model.reached() -> Promise` (the server answers again).
   - `artifacts.flushMarkdown(own) -> Promise`, called in `app.js` right after `artifacts.flushPages` with the same filter. In this task it calls `reached()` on the open models that `own(key)` accepts and remounts the stages that could not open. Task 4 extends it.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 def test_a_page_opens_after_the_app_was_closed_offline(server, browser):
@@ -283,12 +283,12 @@ def test_a_stalled_read_opens_the_copy(server, page):
 
 `Net(ctx)` is a helper in this file built on `ctx.route_web_socket("**/ws", ...)`: `cut()` closes every socket and refuses new ones, `restore()` lets the next retry through. Set `expect(..., timeout=12000)` after a return, since the retry backoff reaches 5 s.
 
-- [ ] **Step 2: Run them and see them fail**
+- [x] **Step 2: Run them and see them fail**
 
 Run: `uv run pytest -q tests/test_artifact_offline_open_browser.py -k "opens or copy"`
 Expected: FAIL with `offline: not connected` in the stage.
 
-- [ ] **Step 3: Implement the open**
+- [x] **Step 3: Implement the open**
 
 - `openQueue` reads the page from the server. A good answer is written with `mdPagePut`. So is the confirmed page each time the queue empties.
 - When the read fails with a code in `UNREACHED`, or has not answered in 4 s and the device has a row or a copy, open from the device with `copy = true`. The row's draft comes first, then the copy. A late answer calls `reached()`.
@@ -297,9 +297,9 @@ Expected: FAIL with `offline: not connected` in the stage.
 - In the card, `published()` and the `Load published` notice also act on `behind`, under the same guards (focus, composition, captures, attachment). **While `copy` is set and `behind` is not, `published()` never calls `refresh()`:** offline it would reopen the same copy forever.
 - `refresh()` calls `closeQueue(model)` before it remounts.
 
-- [ ] **Step 4: Run them and see them pass**, plus `tests/test_markdown_conflicts_browser.py` and `tests/test_artifact_history_browser.py`.
+- [x] **Step 4: Run them and see them pass**, plus `tests/test_markdown_conflicts_browser.py` and `tests/test_artifact_history_browser.py`.
 
-- [ ] **Step 5: Commit** `feat(artifacts): open a page from the device when there is no connection (#1312)`
+- [x] **Step 5: Commit** `feat(artifacts): open a page from the device when there is no connection (#1312)`
 
 ---
 

@@ -155,9 +155,11 @@ export async function mountMarkdown(stage, key, id, upload) {
   // An agent update can arrive while a control has focus, or while a
   // human save is waiting for its reply. Never exchange that draft for
   // the agent's snapshot. A stale write will enter the normal conflict UI.
+  // A copy opened with no connection can be older than the transcript: that is
+  // no reason to reopen it, which offline would find the same copy again.
+  const newer = () => model.behind || (!model.copy && Number(stage.dataset.published) > draft.revision);
   function published() {
-    const revision = Number(stage.dataset.published);
-    if (revision <= draft.revision || !stage.isConnected) return;
+    if (!newer() || !stage.isConnected) return;
     if (draft.pending.length || captures.size || composing || model.uploading || model.attachment ||
         stage.contains(document.activeElement)) {
       model.update();
@@ -165,8 +167,10 @@ export async function mountMarkdown(stage, key, id, upload) {
     }
     refresh();
   }
+  let left = false; // this card gave its place to a fresh mount
   function refresh() {
-    if (draft.pending.length || captures.size || composing || model.uploading || model.attachment) return;
+    if (left || draft.pending.length || captures.size || composing || model.uploading || model.attachment) return;
+    left = true;
     model.retire();
     closeQueue(model);
     stage.replaceChildren();
@@ -185,11 +189,10 @@ export async function mountMarkdown(stage, key, id, upload) {
       notice.append(warning);
     }
     const revision = Number(stage.dataset.published);
-    if (revision > draft.revision && !model.conflict) {
+    if (revision > draft.revision && !model.conflict)
       status.textContent = "Published r"+revision+" · editing r"+draft.revision;
-      if (!draft.pending.length && !model.uploading && !model.attachment)
-        notice.append(button("Load published", refresh));
-    }
+    if (newer() && !model.conflict && !draft.pending.length && !model.uploading && !model.attachment)
+      notice.append(button("Load published", refresh));
     if (model.invalid) notice.append(button("Discard send", model.cancel));
     if (model.error) notice.append(button("Retry", () => {
       model.error = null;
@@ -208,6 +211,7 @@ export async function mountMarkdown(stage, key, id, upload) {
       location.reload();
     }));
   };
+  model.follow = published;
   model.update();
   show(model.mode || "Interactive", model.file);
   published();

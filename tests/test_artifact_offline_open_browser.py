@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 import pytest
@@ -18,7 +18,7 @@ from .test_artifact_autosave_browser import (
 )
 from .test_artifact_bridge_browser import FORM, PROGRAM, STYLE, form
 from .test_artifact_table_browser import table, verify_grid_delivery
-from .test_browser import browser, page, server  # noqa: F401
+from .test_browser import browser, page, server, wait_for_device_copy  # noqa: F401
 from .test_markdown_conflicts_browser import Hold, publish
 
 pytestmark = [pytest.mark.browser, pytest.mark.slow]
@@ -554,3 +554,175 @@ def test_use_published_drops_the_queue(server, page):  # noqa: F811
     expect(page.locator(STATUS)).to_have_text("Saved r2")
     expect(page.locator(".markdown-conflict")).to_have_count(0)
     assert rows(page) == []
+
+
+class Net:
+    """Cut this context's socket and refuse new ones until restore(). Only the
+    socket: the client's files still load."""
+
+    def __init__(self, context):
+        self.down = False
+        self.sockets = []
+        context.route_web_socket("**/ws", self.route)
+
+    def route(self, ws):
+        if self.down:
+            # Closed on the hello: close() deadlocks inside the route handler.
+            ws.on_message(lambda _: ws.close())
+            return
+        ws.connect_to_server()
+        self.sockets.append(ws)
+
+    def cut(self):
+        self.down = True
+        while self.sockets:
+            with suppress(Exception):  # its page may be gone
+                self.sockets.pop().close()
+
+    def restore(self):
+        self.down = False
+
+
+# The retry backoff reaches 5 s.
+BACK = 12000
+
+
+def shown(pg, timeout=BACK):
+    """Wait for the page's frame longer than form() does."""
+    body = pg.frame_locator(".markdown-run iframe").locator("body")
+    expect(body).to_have_attribute("data-ready", "yes", timeout=timeout)
+
+
+def visit(context, srv):
+    """Create the page, answer "4", and wait for the device to hold the page,
+    the transcript and the client. Answers the id and the session's address."""
+    pg = context.new_page()
+    aid = create(pg, srv, FORM, STYLE, PROGRAM)
+    form(pg).fill("4")
+    expect(pg.frame_locator(".markdown-run iframe").locator("output")).to_have_text("4")
+    unqueued(pg)
+    wait_for_device_copy(pg)
+    pg.wait_for_timeout(2500)  # the transcript's save
+    url = pg.url
+    pg.close()
+    return aid, url
+
+
+def test_a_page_opens_after_the_app_was_closed_offline(server, browser):  # noqa: F811
+    context = browser.new_context()
+    aid, url = visit(context, server)
+    server.stop()
+    tab = context.new_page()
+    tab.goto(url)
+    expect(form(tab)).to_have_value("4")
+    expect(tab.locator(STATUS)).to_have_text("Saved copy r1 · no connection")
+    form(tab).fill("7")
+    queued(tab, '"qty":7')
+    tab.close()
+    tab = context.new_page()
+    tab.goto(url)
+    expect(form(tab)).to_have_value("7")
+    server.start()
+    expect(tab.locator(STATUS)).to_have_text("Saved r1", timeout=BACK)
+    unqueued(tab)
+    assert last_answer(server, aid) == {"qty": 7}
+    context.close()
+
+
+FORGET_PAGES = """() => new Promise((resolve, reject) => {
+  const open = indexedDB.open('aegis');
+  open.onsuccess = () => {
+    const tx = open.result.transaction('mdpages', 'readwrite');
+    tx.objectStore('mdpages').clear();
+    tx.oncomplete = () => { open.result.close(); resolve(); };
+    tx.onerror = () => reject(tx.error);
+  };
+})"""
+
+
+def test_a_page_never_opened_here_says_so_and_opens_on_return(server, browser):  # noqa: F811
+    context = browser.new_context()
+    _, url = visit(context, server)
+    tab = context.new_page()
+    bare(tab, server)
+    tab.evaluate(FORGET_PAGES)
+    server.stop()
+    tab.goto(url)
+    stage = tab.locator(".markdown-stage")
+    expect(stage).to_contain_text("This page is not saved on this device.")
+    server.start()
+    shown(tab)
+    expect(form(tab)).to_have_value("4")
+    context.close()
+
+
+@pytest.mark.parametrize("seen", [False, True])
+def test_an_untouched_copy_catches_up(server, browser, seen):  # noqa: F811
+    # With `seen`, this tab heard of r2 while the person was in the page, so its
+    # transcript is ahead of its copy: an offline reload must not remount in a
+    # loop over that.
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    other = browser.new_page(storage_state=context.storage_state())
+    other.goto(pg.url)
+    if seen:
+        form(pg).click()
+    else:
+        net.cut()
+    publish(other, server, aid, "md", FORM.replace("qty", "price"))
+    if seen:
+        expect(pg.locator(STATUS)).to_have_text("Published r2 · editing r1")
+        pg.wait_for_timeout(2500)  # the transcript's save
+        net.cut()
+    pg.reload()
+    expect(form(pg)).to_have_id("qty")
+    pg.locator(".markdown-run iframe").evaluate("f => f.dataset.mark = '1'")
+    pg.wait_for_timeout(2000)
+    expect(pg.locator(".markdown-run iframe[data-mark]")).to_have_count(1)
+    net.restore()
+    expect(form(pg)).to_have_id("price", timeout=BACK)
+    expect(pg.locator(STATUS)).to_have_text("Saved r2")
+    expect(pg.locator(".markdown-conflict")).to_have_count(0)
+    other.close()
+    context.close()
+
+
+def test_an_edited_copy_asks(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    other = browser.new_page(storage_state=context.storage_state())
+    other.goto(pg.url)
+    net.cut()
+    publish(other, server, aid, "md", FORM.replace("qty", "price"))
+    pg.reload()
+    form(pg).fill("9")
+    queued(pg, '"qty":9')
+    net.restore()
+    conflict = pg.locator(".markdown-conflict")
+    expect(conflict).to_contain_text("price", timeout=BACK)
+    expect(conflict).to_contain_text('"qty": 9')
+    click(pg, "Keep mine")
+    expect(pg.locator(STATUS)).to_contain_text("Saved r")
+    unqueued(pg)
+    assert last_answer(server, aid) == {"qty": 9}
+    other.close()
+    context.close()
+
+
+def test_a_stalled_read_opens_the_copy(server, page):  # noqa: F811
+    wire = Hold(page)
+    create(page, server, FORM, STYLE, PROGRAM)
+    form(page).fill("4")
+    unqueued(page)
+    page.wait_for_timeout(2500)  # the transcript's save
+    wire.op = "markdown.read"
+    page.reload()
+    shown(page, 8000)
+    expect(form(page)).to_have_value("4")
+    expect(page.locator(STATUS)).to_have_text("Saved copy r1 · no connection")
+    wire.resume()
+    expect(page.locator(STATUS)).to_have_text("Saved r1")

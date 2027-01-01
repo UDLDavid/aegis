@@ -1074,6 +1074,8 @@ function sessionHandlers(server) {
       outbox.flushNow((key) => app.forKey(key).server === server);
       // And so does what a page saved with aegis.state while it was out of reach.
       artifacts.flushPages((key) => app.forKey(key).server === server);
+      // And the answers and Sends a Markdown page could not deliver.
+      artifacts.flushMarkdown((key) => app.forKey(key).server === server);
     },
     (ops) => {
       for (const op of ops) {

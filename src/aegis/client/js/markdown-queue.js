@@ -5,12 +5,18 @@
 // The rules: the row is written before a request leaves, so a Send's nonce is
 // on the device first; the base of an unacknowledged draft never advances on
 // reload; and a row has one owner at a time, the holder of the Web Lock
-// aegis.md.<qid>, so two tabs never overwrite each other's answers.
+// aegis.md.<qid>, so two tabs never overwrite each other's answers. With the
+// server out of reach a page opens from the device, its row first and then its
+// copy, and is a `copy` until the server has been heard.
 
-import { mdQueueDrop, mdQueueFor, mdQueuePut, mdQueueTake } from "./devicestore.js";
+import { mdPageGet, mdPagePut, mdQueueDrop, mdQueueFor, mdQueuePut, mdQueueTake } from "./devicestore.js";
 
+// Codes that mean the server was out of reach, not that it refused.
+export const UNREACHED = new Set(["offline", "server_offline", "timeout"]);
+const NOT_SAVED = "This page is not saved on this device. It opens when the connection is back.";
 const PREFIX = "aegis.md.";
 const LOCK_WAIT_MS = 1000; // a reloaded tab's old document may still be letting go
+const READ_WAIT_MS = 4000; // then a page the device holds opens without the answer
 const models = new Map(); // page -> {opening, model}
 let call = async () => {};
 let changed = () => {};
@@ -52,6 +58,26 @@ export function closeQueue(model) {
   const page = pageOf(model.key, model.id);
   if (models.get(page)?.model === model) models.delete(page);
   model.release();
+}
+
+// The server answers again for the sessions `own` accepts: the queues this tab
+// holds open go out, and their copies are checked against it.
+export async function flushQueues(own = () => true) {
+  await Promise.all(
+    [...models.values()].map(async ({ opening }) => {
+      const model = await opening.catch(() => null);
+      if (model && own(model.key)) await model.reached();
+    }),
+  );
+}
+
+// `promise`, or a "timeout" rejection once `ms` have gone by.
+function within(promise, ms) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error("no answer"), { code: "timeout" })), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
 // Resolves with the release of the lock aegis.md.<qid>, held until it is
@@ -106,51 +132,66 @@ async function open(key, id) {
   // Own the row before reading the page: its last owner may still be sending
   // from it, and a draft built on an older read would conflict with that.
   const { qid, row, release } = await claim(key, id);
-  let remote;
-  try {
-    remote = await call(key, "markdown.read", { artifact_id: id });
-  } catch (error) {
-    release();
-    throw error;
-  }
   // A queue the device refused to take over is still in the tab.
   let tabCopy = row ? null : PREFIX + key + "." + id;
   const local = row ? row.draft : JSON.parse(sessionStorage.getItem(tabCopy));
   // Older tabs may have queued a review choice ahead of a real edit.
   // Never mount the blocked state. Keep actual edits for conflict recovery.
   if (local?.pending[0]?.decision) local.pending.shift();
-  const draft = local?.pending.length
-    ? local
-    : {
-        version: remote.version,
-        state: remote.state,
-        confirmed: { files: filesOf(remote), state: remote.state },
-        revision: remote.revision,
-        files: filesOf(remote),
-        pending: [],
-      };
+  const unsent = local?.pending.length ? local : null;
+  const kept = await mdPageGet(key, id);
+  const reading = call(key, "markdown.read", { artifact_id: id });
+  let remote = null;
+  try {
+    remote = await (unsent || kept ? within(reading, READ_WAIT_MS) : reading);
+  } catch (error) {
+    // Out of reach keeps the claim, and the page is built from the device.
+    const here = UNREACHED.has(error.code) && (unsent || kept);
+    if (!here) {
+      release();
+      if (!UNREACHED.has(error.code)) throw error;
+      throw Object.assign(new Error(NOT_SAVED), { code: error.code });
+    }
+  }
+  const page = remote ?? kept;
+  const draft = unsent ?? {
+    version: page.version,
+    state: page.state,
+    confirmed: { files: filesOf(page), state: page.state },
+    revision: page.revision,
+    files: filesOf(page),
+    pending: [],
+  };
   if (draft.review) {
     draft.state = null;
     delete draft.review;
   }
   let busy = false;
+  let flying = Promise.resolve(); // the flush under way, or the last one
   let written = Promise.resolve();
   const model = {
     key,
     id,
-    title: remote.title,
+    title: remote?.title || row?.title || kept?.title || "",
     qid,
     draft,
     status: "",
     memory: false, // the device refused to store the queue
+    copy: !remote, // opened from the device, not yet checked against the server
+    behind: false, // the server holds something newer than this copy
     update: () => {},
     enqueue,
     flush,
     keep,
     cancel,
     drop,
+    reached,
     release,
   };
+  // What the device opens this page from next time, with no connection.
+  function keepCopy({ revision, version, md, css, js, state }) {
+    mdPagePut(key, id, { title: model.title, revision, version, md, css, js, state });
+  }
   function forgetTabCopy() {
     if (tabCopy) sessionStorage.removeItem(tabCopy);
     tabCopy = null;
@@ -221,8 +262,38 @@ async function open(key, id) {
     draft.pending.length = 0;
     return persist();
   }
-  async function flush() {
-    if (busy || model.conflict || model.error || model.invalid) return;
+  // The server answers again. What is queued goes out; a copy is then checked
+  // against the page, and one that fell behind says so to its card.
+  async function reached() {
+    model.error = null;
+    const idle = !draft.pending.length;
+    if (!idle) await flush();
+    if (!model.copy || draft.pending.length) return;
+    let latest;
+    try {
+      latest = await call(key, "markdown.read", { artifact_id: id });
+    } catch (error) {
+      if (!UNREACHED.has(error.code)) status(error.message);
+      return;
+    }
+    if (draft.pending.length) return flush(); // written while it was read
+    if (latest.revision === draft.revision && latest.version === draft.version) {
+      model.copy = false;
+      keepCopy(latest);
+      if (idle) status("Saved r" + draft.revision);
+      else model.update();
+    } else {
+      model.behind = true;
+      status(`Saved copy r${draft.revision} · the page has changed`);
+    }
+    model.follow?.();
+  }
+  // Answers the flush under way, so a caller can wait for it.
+  function flush() {
+    if (!busy && !model.conflict && !model.error && !model.invalid) flying = drain();
+    return flying;
+  }
+  async function drain() {
     busy = true;
     let accepted = false;
     const ask = (op, params) => call(key, op, { ...params, artifact_id: id });
@@ -253,6 +324,7 @@ async function open(key, id) {
           : await ask("markdown.state", { ...base, ...item });
         if (saved.error === "conflict") {
           const remote = await ask("markdown.read", {});
+          model.copy = model.behind = false; // the server has been heard
           // A save whose reply was lost conflicts with itself: the page
           // already holds what this item would have written. Sources count
           // only as exactly our own publish, one revision on with the version
@@ -284,6 +356,7 @@ async function open(key, id) {
             else delete next.reconcile;
           }
         }
+        model.copy = model.behind = false; // it took what was built on this base
         draft.revision = saved.revision;
         draft.version = saved.version;
         draft.confirmed = { files: item.files ?? draft.confirmed.files, state: saved.state };
@@ -292,6 +365,7 @@ async function open(key, id) {
         if (!item.files) model.notify?.(saved.state);
         persist();
       }
+      keepCopy({ ...draft.confirmed.files, revision: draft.revision, version: draft.version, state: draft.confirmed.state });
       status(accepted ? "Accepted" : "Saved r" + draft.revision);
     } catch (error) {
       if (draft.pending[0]?.nonce && ["table_policy", "bad_params"].includes(error.code)) {
@@ -307,6 +381,14 @@ async function open(key, id) {
   }
   // A row left with nothing to send.
   if (local && !draft.pending.length) persist();
-  flush();
+  if (remote) keepCopy(remote);
+  else {
+    // The answer that did not come in time, if it comes, is the server's.
+    reading.then(reached, (error) => {
+      if (!UNREACHED.has(error.code)) reached();
+    });
+  }
+  if (draft.pending.length) flush();
+  else model.status = model.copy ? `Saved copy r${draft.revision} · no connection` : "Saved r" + draft.revision;
   return model;
 }
