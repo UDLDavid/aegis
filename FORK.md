@@ -6,8 +6,9 @@ lo que se instala en los servidores es una etiqueta suya: `udl-AAAA.MM.DD`.
 
 - Remotos (en `~/proyectos/aegis`): `origin` = `UDLDavid/aegis` (este fork),
   `upstream` = `syalia-srl/aegis`.
-- Base actual (2026-12-31, `udl-2026.12.31`): `upstream/main` = `b6277ff9`
+- Base actual (desde 2026-12-31, `udl-2026.12.31`): `upstream/main` = `b6277ff9`
   (release 2.23.1), unida con un merge sobre la serie anterior (`3fe1ab31`).
+  Etiqueta actual: `udl-2027.01.01`, la misma base más la serie H.
   La versión de `pyproject.toml` es la de upstream: 2.23.1.
 - PRs a upstream, todos abiertos y todos dentro de `udl/deploy`: #1114
   `pool-attribution`, #1115 `pool-connection`, #1136 `fix/message-delta-context`,
@@ -15,8 +16,9 @@ lo que se instala en los servidores es una etiqueta suya: `udl-AAAA.MM.DD`.
   `fix/price-agent-model`, #1225 `cascade-cross-harness`, #1249
   `issue-1244-session-lineage-env` (entró como el #2 del fork) y #1311
   `issue-1310-artifact-offline-state`.
-- Solo del fork: la serie D (Command Code), este `FORK.md` y el método delfoss
-  (`AGENTS.md`, `.claude/settings.json`, #10 y #11 del `main` del fork).
+- Solo del fork: la serie D (Command Code), la serie H (popup de los chips, #15
+  del fork), este `FORK.md` y el método delfoss (`AGENTS.md`,
+  `.claude/settings.json`, #10 y #11 del `main` del fork).
 
 ### La unión con upstream 2.23.1 (2026-12-31)
 
@@ -151,6 +153,22 @@ Merge limpio.
 
 `Ranking.score_for` lee un id sin prefijo bajo el proveedor de la conexión.
 Conflicto con la reescritura de `ranking.py` de upstream: se portó encima.
+
+### H. Popup de los chips del compositor — rama `issue-13-popup-chips`, PR #15 del fork
+
+Qué se rompe sin esto: tocar el chip de modelo, esfuerzo o permiso borra el
+texto que se estaba escribiendo. Con esto, cada chip abre un popup y solo `full`
+pide confirmación. Entró con un merge del `main` del fork (`4bff195a`).
+Conflictos de esa unión: `DESIGN.md`, `session.py`, `fake_claude.py` y
+`test_lineage_env.py`, todos por el #2 del fork, que `udl/deploy` ya llevaba
+adaptado; se conservó el lado de `udl/deploy`. Prueba:
+`tests/test_chip_popup_browser.py tests/test_browser.py`.
+
+Fallos de esta máquina en `udl-2027.01.01` que también da `udl-2026.12.31`:
+`test_artifact_buffers`, `test_artifact_ranges` (Node lee los módulos del cliente
+como CommonJS), `test_a_long_press_on_a_tab_opens_the_sheet_and_a_card_keeps_its_menu`
+y, con la CPU cargada,
+`test_a_sessions_patch_redraws_only_its_own_tab_and_card`.
 
 ## Desplegar
 
