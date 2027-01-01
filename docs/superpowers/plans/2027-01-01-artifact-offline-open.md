@@ -76,7 +76,7 @@
   - `mdQueueDrop(qid) -> Promise`
   - `mdQueueFor(key, id) -> Promise<row[]>` and `mdQueueAll() -> Promise<row[]>`, oldest `saved_at` first.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 The file starts with `pytestmark = [pytest.mark.browser, pytest.mark.slow]` and imports `browser`, `page` and `server` from `.test_browser`. `STORE` is `"import('/static/js/devicestore.js')"`.
 
@@ -119,12 +119,12 @@ def test_the_device_keeps_the_fifty_pages_opened_last(server, page):
 
 Each test first does `page.goto(server.url)` and waits for `#a2[data-view=fleet]`. The two about the old database open it by hand from a page that has not loaded the client (`{origin}/manifest.webmanifest`).
 
-- [ ] **Step 2: Run them and see them fail**
+- [x] **Step 2: Run them and see them fail**
 
 Run: `uv run pytest -q tests/test_artifact_offline_open_browser.py`
 Expected: FAIL, `s.mdQueuePut is not a function`.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 - `VERSION = 3`; stores `mdpages` (key `pageKey(key, id)`, index `opened_at`) and `mdqueue` (key `qid`, index `page`).
 - `KEEP_PAGES = 50`. `mdPagePut` drops the oldest `opened_at` beyond it in the same transaction, as `saveTranscript` does by `seq`.
@@ -132,12 +132,12 @@ Expected: FAIL, `s.mdQueuePut is not a function`.
 - `onblocked` still resolves `null` so nothing waits, but a later `onsuccess` replaces `opening` with the database. Each connection sets `onversionchange = () => { db.close(); opening = null; }`, so part 2's upgrade is not blocked by this build.
 - Update the module's head comment, which names every store.
 
-- [ ] **Step 4: Run them and see them pass**, with the neighbours that read the store:
+- [x] **Step 4: Run them and see them pass**, with the neighbours that read the store:
 
 Run: `uv run pytest -q tests/test_artifact_offline_open_browser.py tests/test_artifact_offline_state_browser.py && uv run pytest -q tests/test_browser.py -k "device_store or indexeddb or refused_token or offline"`
 Expected: PASS.
 
-- [ ] **Step 5: Commit** `feat(client): keep artifact pages and their unsent answers on the device (#1312)`
+- [x] **Step 5: Commit** `feat(client): keep artifact pages and their unsent answers on the device (#1312)`
 
 ---
 

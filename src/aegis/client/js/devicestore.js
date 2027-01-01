@@ -2,14 +2,21 @@
 // and for a cold start that asks the server only for what changed: the last
 // Fleet, the KEEP transcripts saved most recently (as the wire carried them,
 // without collapsed detail), the outbox of messages written offline
-// (outbox.js), and the state an artifact's page saved that the server has not
-// acknowledged (artifacts.js). One IndexedDB database per origin. Every call resolves, never
-// rejects: a browser without IndexedDB, or with storage blocked, keeps
-// nothing and aegis works online as before.
+// (outbox.js), the state an artifact's page saved that the server has not
+// acknowledged (artifacts.js), and, for Markdown pages, a copy of the
+// KEEP_PAGES opened last and the queue of answers and Sends the server has
+// not taken (markdown-queue.js). Copies and queues are separate stores, so
+// dropping a copy can never touch an answer. One IndexedDB database per
+// origin. Every call resolves, never rejects: a browser without IndexedDB,
+// or with storage blocked, keeps nothing and aegis works online as before.
 
 const DB = "aegis";
-const VERSION = 2;
+const VERSION = 3;
 const KEEP = 20;
+const KEEP_PAGES = 50;
+const STORES = ["fleet", "transcripts", "outbox", "pages", "mdpages", "mdqueue"];
+const INDEXES = [["transcripts", "seq"], ["mdpages", "opened_at"], ["mdqueue", "page"]];
+const pageKey = (key, id) => `${key}\n${id}`;
 let opening = null;
 
 function open() {
@@ -24,12 +31,25 @@ function open() {
       }
       req.onupgradeneeded = () => {
         const db = req.result;
-        for (const name of ["fleet", "transcripts", "outbox", "pages"]) if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
-        const tr = req.transaction.objectStore("transcripts");
-        if (!tr.indexNames.contains("seq")) tr.createIndex("seq", "seq");
+        for (const name of STORES) if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
+        for (const [store, index] of INDEXES) {
+          const os = req.transaction.objectStore(store);
+          if (!os.indexNames.contains(index)) os.createIndex(index, index);
+        }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        // A newer build's upgrade waits for every older connection to close.
+        db.onversionchange = () => {
+          db.close();
+          opening = null;
+        };
+        // After a blocked open this comes late: later calls get the database.
+        opening = Promise.resolve(db);
+        resolve(db);
+      };
       req.onerror = () => resolve(null);
+      // A tab on an older build holds the upgrade: nothing waits for it.
       req.onblocked = () => resolve(null);
     });
   return opening;
@@ -82,8 +102,10 @@ export const saveTranscript = (key, { entries, rev }) =>
     };
   });
 
+// A refused token empties the device, except unsent answers: the queues, and
+// the states historical pages have not sent.
 export async function clearDevice() {
-  for (const name of ["fleet", "transcripts", "outbox", "pages"]) await run(name, "readwrite", (os) => os.clear());
+  for (const name of ["fleet", "transcripts", "outbox", "mdpages"]) await run(name, "readwrite", (os) => os.clear());
 }
 
 // The outbox store, for outbox.js: one draft per session key. Every change is
@@ -154,8 +176,43 @@ export async function outboxAll() {
 // saved_at}. It is written before the save is sent and dropped once the server
 // answers, so a connection that dies mid-save, or a tab closed offline, loses
 // nothing the person did in the page.
-const pageKey = (key, id) => `${key}\n${id}`;
 export const pageStatePut = (key, id, state) =>
   run("pages", "readwrite", (os) => os.put({ key, id, state, saved_at: Date.now() }, pageKey(key, id)));
 export const pageStateDrop = (key, id) => run("pages", "readwrite", (os) => os.delete(pageKey(key, id)));
 export const pageStateAll = async () => (await run("pages", "readonly", (os) => os.getAll())) || [];
+
+// A Markdown page as it was last read from the server, {title, revision,
+// version, md, css, js, state}, so it opens with no connection. The copies
+// opened longest ago beyond KEEP_PAGES are dropped in the same transaction.
+export const mdPagePut = (key, id, page) =>
+  run("mdpages", "readwrite", (os) => {
+    const record = { key, id, page: pageKey(key, id), ...page, opened_at: Date.now() };
+    const req = os.put(record, pageKey(key, id));
+    req.addEventListener("success", () => {
+      os.count().onsuccess = (c) => {
+        let extra = c.target.result - KEEP_PAGES;
+        if (extra <= 0) return;
+        os.index("opened_at").openKeyCursor().onsuccess = (e) => {
+          const cur = e.target.result;
+          if (!cur || extra-- <= 0) return;
+          os.delete(cur.primaryKey);
+          cur.continue();
+        };
+      };
+    });
+    return req;
+  }).then((done) => done !== null);
+export const mdPageGet = (key, id) => run("mdpages", "readonly", (os) => os.get(pageKey(key, id)));
+
+// The queues, for markdown-queue.js: one row per queue, {qid, key, id, title,
+// draft, why, message_nonce?}. A page can have several, one per tab that wrote
+// with no connection. mdQueuePut answers true only once the row is committed.
+export const mdQueuePut = (row) =>
+  run("mdqueue", "readwrite", (os) =>
+    os.put({ ...row, page: pageKey(row.key, row.id), saved_at: Date.now() }, row.qid),
+  ).then((done) => done !== null);
+export const mdQueueDrop = (qid) => run("mdqueue", "readwrite", (os) => os.delete(qid));
+const oldestFirst = (rows) => (rows || []).sort((a, b) => a.saved_at - b.saved_at);
+export const mdQueueFor = async (key, id) =>
+  oldestFirst(await run("mdqueue", "readonly", (os) => os.index("page").getAll(pageKey(key, id))));
+export const mdQueueAll = async () => oldestFirst(await run("mdqueue", "readonly", (os) => os.getAll()));
