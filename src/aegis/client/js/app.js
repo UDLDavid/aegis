@@ -377,6 +377,7 @@ artifacts.setup({
   waitOnline: () => waitOnline(),
   local: (key) => !app.forKey(key).server,
   via: (key) => (app.forKey(key).server ? `/via/${app.forKey(key).server}` : ""),
+  reachable: (key) => app.conn.open && !app.isOff(app.forKey(key).server),
   confirmVersion: (details) => untestedAsk(details),
 });
 const pointing = { items: (ctx) => pointItems(ctx), send: (key, text) => toComposer(key, text) };

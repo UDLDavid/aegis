@@ -375,7 +375,7 @@ Reasons: ` after your Send`, ` after 7 days without opening it`, ` to make room`
 - Consumes: `Media`, `artifacts.flushMarkdown(own)`.
 - Produces: `resumeMedia(own)`, called at the start of `flushMarkdown`; `movedAt() -> number`, when the last clip byte arrived.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `Net` cuts only the socket; here `context.set_offline(True)` cuts the downloads too.
 
@@ -405,9 +405,9 @@ def test_a_new_version_downloads_only_what_changed(server, browser):
     # r2 drops a, keeps b, adds c: only c is requested, and a is gone from mdclips.
 ```
 
-- [ ] **Step 2: Run them and see them fail.** Run: `uv run pytest -q tests/test_artifact_media_browser.py -k "offline or cut or stalls or slowly or two_tabs or new_version"`
+- [x] **Step 2: Run them and see them fail.** Run: `uv run pytest -q tests/test_artifact_media_browser.py -k "offline or cut or stalls or slowly or two_tabs or new_version"`
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 - A download with no byte for 30 s is aborted. A failed clip goes to the end of the queue; when a round ends with failures, the next starts on `resumeMedia` or 15 s later while the server is reachable.
 - A 404 marks that clip missing and is not retried until the page is read again.
@@ -415,9 +415,9 @@ def test_a_new_version_downloads_only_what_changed(server, browser):
 - `queueCall`'s stall timer, when it fires: if a clip byte arrived in the last 5 s and the call has waited less than 60 s, it waits another 5 s instead of dropping the socket. A link that is delivering clips is slow, not dead.
 - The first stored clip asks for persistent storage, once per page load, as the queue does.
 
-- [ ] **Step 4: Run the whole file, and `tests/test_artifact_offline_open_browser.py -k "stalled or slow"`.** Expected: PASS.
+- [x] **Step 4: Run the whole file, and `tests/test_artifact_offline_open_browser.py -k "stalled or slow"`.** Expected: PASS.
 
-- [ ] **Step 5: Commit** `feat(artifacts): resume a page's clips and keep answers first on a slow link (#1312)`
+- [x] **Step 5: Commit** `feat(artifacts): resume a page's clips and keep answers first on a slow link (#1312)`
 
 ---
 
@@ -518,6 +518,17 @@ Expected: all pass.
 - **After it is installed**, tell `calm-cerf-12` with `peer_handoff`: videos go inside the page, up to 20 MB each, 200 MB and 500 files a page; republish `art-f801f92a` with `artifact_update`, and the 27 cases as a new artifact.
 - **Part 2 is good when the person has done this on their phone:** open each page with a connection until it says "Media on this device", turn on airplane mode, close and reopen aegis, watch and answer, turn airplane mode off, and see the Send arrive.
 - Going back to an older build leaves the device store unused until the newer one returns, as in part 1.
+
+## Departures found while building Tasks 3-5
+
+- **The frame's `IntersectionObserver` names its root (`root: document`).** Measured: with the implicit root a sandboxed frame gets no `rootMargin`.
+- **A deleted clip's `take` stays pending**, so the frame shows it waiting and it plays as soon as the person presses `Download again`, with no reload.
+- **The media line also says `N MB on this device`, with the delete button,** in the deleted, missing and unkept states when clips are stored, so the card always says what the page takes.
+- **Beyond the listed interface:** `openMedia` takes a fifth argument, `after`; `Media` has `synced`, `broken(name)`, `resume()`, `stop()` and `heard()`; `setupMedia` also takes `reachable(key)`; `devicestore.js` has `mdClipGet`.
+- **The list a model holds is `undefined`, not empty, when this device does not know it** (a copy kept before pages had files); only an empty list removes clips.
+- **A 404 is asked for again only when the page is next shown or its list changes.**
+- **A clip whose server copy is damaged is downloaded again every 15 s** while the tab lives; there is no backoff.
+- **In a second tab the line counts stored clips only:** it shows no bytes in flight and does not hear the downloading tab's failures.
 
 ## Left out on purpose
 

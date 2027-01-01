@@ -12,23 +12,42 @@
 // aegis.media what it stored. Deleted clips are not downloaded again until the
 // person asks. On a device that will not store them, only the clips the frame
 // asks for are downloaded, and are held in memory.
+//
+// A download with no byte for 30 s is given up. A clip that did not arrive
+// waits for the next round: at once when the server is heard again
+// (resumeMedia), else 15 s later while it is reachable. One the server answers
+// 404 for is not asked for again until the page is read again. A clip starts
+// over: nothing resumes inside one.
 
 import {
   mdClipGet, mdClipPut, mdClipsFor, mdMediaAgain, mdMediaDrop, mdMediaOpen,
 } from "./devicestore.js";
 
 const LANES = 3;
+const STALL_MS = 30000;
+const RETRY_MS = 15000;
 // The one shape /files and /via serve: a linked server's list is not trusted to
 // name any other address on this origin.
 const SENT = /^\/files\/[A-Za-z0-9_-]+\/[^/?#]+$/;
 const medias = new Map(); // page -> Media
 let base = () => ""; // key -> "" or /via/<server>
+let reachable = () => true; // key -> whether its server answers now
+let moved = 0; // when the last byte of a clip arrived
+let asked = false; // for storage the browser will not clear, once per page load
 const tabs = globalThis.BroadcastChannel ? new BroadcastChannel("aegis.media") : null;
 if (tabs) tabs.onmessage = ({ data }) => medias.get(data?.page)?.heard(data);
 
 export function setupMedia(opts) {
   base = opts.base ?? base;
+  reachable = opts.reachable ?? reachable;
 }
+
+// The servers of the sessions `own` accepts were heard: what failed is tried now.
+export function resumeMedia(own) {
+  for (const media of medias.values()) if (own(media.key)) media.resume();
+}
+
+export const movedAt = () => moved;
 
 const pageOf = (key, id) => `${key}\n${id}`;
 
@@ -65,7 +84,8 @@ class Media {
   #memory = new Map(); // fingerprint -> Blob, on a device that stores nothing
   #gone = new Set(); // deleted, until the person asks for them
   #lost = new Set(); // the server answered 404
-  #failed = new Set(); // did not arrive whole: tried again when opened again
+  #failed = new Set(); // did not arrive whole: waits for the next round
+  #retry = 0; // the timer of that round
   #broken = new Set(); // names this device cannot play
   #partial = new Map(); // fingerprint -> {bytes, stop} while it downloads
   #waiters = new Map(); // fingerprint -> [resolve] of the takes under way
@@ -177,6 +197,24 @@ class Media {
     for (const { stop } of this.#partial.values()) stop.abort();
     for (const sha of [...this.#waiters.keys()]) this.#give(sha, null);
     this.#files = [];
+    clearTimeout(this.#retry);
+  }
+
+  // Try again what did not arrive.
+  resume() {
+    clearTimeout(this.#retry);
+    this.#retry = 0;
+    this.#failed.clear();
+    this.#ready.then(() => this.#pump());
+  }
+
+  #retryLater() {
+    if (this.#retry || !this.#failed.size) return;
+    this.#retry = setTimeout(() => {
+      this.#retry = 0;
+      if (reachable(this.key)) this.resume();
+      else this.#retryLater();
+    }, RETRY_MS);
   }
 
   // Another tab stored a clip, wants one, or changed what is deleted.
@@ -283,6 +321,7 @@ class Media {
         () => {
           this.#pumping = null;
           this.#changed();
+          this.#retryLater();
           this.#pump(); // asked for while the last lane was ending
         },
         (error) => {
@@ -296,6 +335,12 @@ class Media {
     const { sha256: sha, name, size, type, url } = file;
     const part = { bytes: 0, stop: new AbortController() };
     this.#partial.set(sha, part);
+    let stall;
+    const patience = () => {
+      clearTimeout(stall);
+      stall = setTimeout(() => part.stop.abort(), STALL_MS);
+    };
+    patience();
     try {
       if (!SENT.test(url)) throw new Error("not a sent file: " + url);
       // no-store: the browser would keep a second copy of its own.
@@ -309,17 +354,21 @@ class Media {
       const chunks = [];
       const reader = reply.body.getReader();
       for (let read; !(read = await reader.read()).done; ) {
+        moved = Date.now();
+        patience();
         chunks.push(read.value);
         part.bytes += read.value.length;
         if (part.bytes > size) throw new Error(`${name} is larger than listed`);
         this.#changed();
       }
+      clearTimeout(stall);
       const blob = new Blob(chunks, { type });
       if (blob.size !== size || (await sha256(blob)) !== sha) throw new Error(`${name} did not arrive whole`);
       await this.#store(file, blob);
     } catch {
-      if (!part.stop.signal.aborted) this.#failed.add(sha);
+      if (!this.#gone.has(sha)) this.#failed.add(sha);
     } finally {
+      clearTimeout(stall);
       this.#partial.delete(sha);
       this.#changed();
     }
@@ -332,6 +381,8 @@ class Media {
       if (answer === "kept") {
         this.#held.add(sha);
         this.#tell({ stored: sha });
+        if (!asked) navigator.storage?.persist?.()?.catch(() => {});
+        asked = true;
         return this.#give(sha, blob);
       }
       this.#keeps = false;

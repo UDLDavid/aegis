@@ -1,6 +1,7 @@
 """The clips of a Markdown page on this device: stored, downloaded and played
 in the page with or without a connection (#1312, part 2)."""
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -9,17 +10,25 @@ import pytest
 from playwright.sync_api import expect
 
 from .test_artifact_assets import VIDEO, clip
-from .test_artifact_autosave_browser import tool, until
+from .test_artifact_autosave_browser import queued, tool, unqueued
 from .test_artifact_bridge_browser import FORM, PROGRAM, STYLE, form
 from .test_artifact_offline_open_browser import (
     NO_STORE,
     ROW,
     STORE,
+    Net,
     bare,
     home,
     last_answer,
 )
-from .test_browser import browser, linked, page, server, spawn  # noqa: F401
+from .test_browser import (  # noqa: F401
+    browser,
+    linked,
+    page,
+    server,
+    spawn,
+    wait_for_device_copy,
+)
 
 pytestmark = [pytest.mark.browser, pytest.mark.slow]
 
@@ -350,9 +359,7 @@ def test_a_page_without_files_says_nothing_about_media(server, page):  # noqa: F
 
 def test_a_clip_plays_before_the_rest_arrive(server, page):  # noqa: F811
     held = []
-    page.route(
-        re.compile(r".*/files/.*/[bc]\.mp4"), lambda route: held.append(route)
-    )
+    page.route(re.compile(r".*/files/.*/[bc]\.mp4"), lambda route: held.append(route))
     media(page, server, big("a.mp4", "b.mp4", "c.mp4"))
     expect(page.locator(LINE)).to_contain_text(
         "Media: 1 of 3 · 1.0 of 3.0 MB", timeout=10_000
@@ -557,3 +564,220 @@ def test_a_linked_servers_clips_come_through_it(linked, browser):  # noqa: F811
     origin = linked.alpha.url.split("?")[0].split("#")[0].rstrip("/")
     assert asked and all(u.startswith(origin + "/via/beta/files/") for u in asked)
     context.close()
+
+
+def names(urls: list[str]) -> list[str]:
+    return sorted(url.rsplit("/", 1)[1] for url in urls)
+
+
+def waits(pg, condition, timeout=10) -> None:
+    """Let Playwright run, and its route handlers, until `condition()`."""
+    for _ in range(timeout * 20):
+        if condition():
+            return
+        pg.wait_for_timeout(50)
+    raise AssertionError("never true")
+
+
+def test_clips_play_offline_after_the_app_was_closed(server, browser):  # noqa: F811
+    context = browser.new_context()
+    pg = context.new_page()
+    clips = big("a.mp4", "b.mp4")
+    md = FORM + "\n\n" + videos(*clips)
+    aid = media(pg, server, clips, md=md, css=STYLE + CLIP_CSS, js=PROGRAM)
+    expect(pg.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    wait_for_device_copy(pg)
+    pg.wait_for_timeout(2500)  # the transcript's save
+    url = pg.url
+    pg.close()
+    server.stop()
+    tab = context.new_page()
+    tab.goto(url)
+    for name in clips:
+        plays(tab, name)
+    expect(tab.locator(LINE)).to_contain_text(ON_DEVICE + "2.0 MB")
+    form(tab).fill("7")
+    queued(tab, '"qty":7')
+    server.start()
+    expect(tab.locator(STATUS)).to_have_text("Saved r1", timeout=15_000)
+    unqueued(tab)
+    assert last_answer(server, aid) == {"qty": 7}
+    context.close()
+
+
+def test_a_cut_download_goes_on_with_what_is_missing(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    held = []
+    later = re.compile(r".*/files/.*/[cde]\.mp4")
+    context.route(later, lambda route: held.append(route))
+    pg = context.new_page()
+    clips = big(*(f"{c}.mp4" for c in "abcde"))
+    media(pg, server, clips, css=CLIP_CSS)
+    line = pg.locator(LINE)
+    expect(line).to_contain_text("Media: 2 of 5 · 2.0 of 5.0 MB", timeout=10_000)
+    waits(pg, lambda: len(held) == 3)
+    context.set_offline(True)
+    net.cut()
+    for route in held:
+        route.abort("internetdisconnected")
+    context.unroute(later)
+    expect(line).to_contain_text(
+        "Media: 2 of 5 · 2.0 of 5.0 MB · goes on when the connection is back"
+    )
+    plays(pg, "a.mp4")
+    plays(pg, "b.mp4")
+    pg.evaluate("location.hash = '#fleet'")
+    pg.wait_for_selector("#a2[data-view=fleet]")
+    asked = requested(pg)
+    context.set_offline(False)
+    net.restore()
+    waits(pg, lambda: kept(pg) == sum(map(len, clips.values())), timeout=30)
+    assert names(asked) == ["c.mp4", "d.mp4", "e.mp4"]
+    context.close()
+
+
+def test_a_download_that_stalls_is_tried_again(server, page):  # noqa: F811
+    tries = []
+
+    def answer(route):
+        tries.append(route)
+        if len(tries) > 1:
+            route.continue_()
+
+    page.route(re.compile(r".*/files/.*/b\.mp4"), answer)
+    media(page, server, big("a.mp4", "b.mp4", "c.mp4"), css=CLIP_CSS)
+    line = page.locator(LINE)
+    expect(line).to_contain_text("Media: 2 of 3", timeout=10_000)
+    plays(page, "a.mp4")
+    plays(page, "c.mp4")
+    # 30 s without a byte, then the next round 15 s later.
+    expect(line).to_contain_text(ON_DEVICE, timeout=60_000)
+    assert len(tries) == 2
+
+
+class HeldReply:
+    """Hold every reply to `op` until release(), on a socket that works."""
+
+    def __init__(self, pg, op):
+        self.op = op
+        self.sockets = 0
+        self.held = []
+        pg.route_web_socket("**/ws", self.route)
+
+    def route(self, ws):
+        self.sockets += 1
+        upstream = ws.connect_to_server()
+        calls = set()
+
+        def request(raw):
+            m = json.loads(raw)
+            if m.get("op") == self.op:
+                calls.add(m["id"])
+            upstream.send(raw)
+
+        def reply(raw):
+            m = json.loads(raw)
+            if m.get("t") == "reply" and m.get("id") in calls:
+                self.held.append((ws, raw))
+            else:
+                ws.send(raw)
+
+        ws.on_message(request)
+        upstream.on_message(reply)
+
+    def release(self):
+        ws, raw = self.held[-1]
+        ws.send(raw)
+
+
+@pytest.mark.parametrize("moving", [True, False])
+def test_a_slow_answer_keeps_the_socket_while_clips_arrive(server, page, moving):  # noqa: F811
+    wire = HeldReply(page, "markdown.state")
+    md = FORM + "\n\n" + videos("a.mp4")
+    media(page, server, big("a.mp4"), md=md, css=STYLE + CLIP_CSS, js=PROGRAM)
+    line = page.locator(LINE)
+    expect(line).to_contain_text(ON_DEVICE, timeout=10_000)
+    if moving:
+        # Again, over a link that takes 20 s to bring the megabyte.
+        line.get_by_role("button", name="Delete from this device").click()
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Network.enable")
+        slow = dict(downloadThroughput=50 * 1024, uploadThroughput=50 * 1024)
+        cdp.send(
+            "Network.emulateNetworkConditions",
+            dict(offline=False, latency=0) | slow,
+        )
+        line.get_by_role("button", name="Download again").click()
+        expect(line).to_contain_text("Media: 0 of 1")
+    form(page).fill("7")
+    page.wait_for_timeout(12_500)  # the stall timer is 10 s and a little
+    if moving:
+        assert wire.sockets == 1
+        expect(line).to_contain_text("Media: 0 of 1")
+        wire.release()
+        expect(page.locator(STATUS)).to_have_text("Saved r1")
+    else:
+        assert wire.sockets == 2
+
+
+@pytest.mark.parametrize("closes", [False, True])
+def test_two_tabs_download_once(server, browser, closes):  # noqa: F811
+    context = browser.new_context()
+    held = []
+    context.route("**/files/**", lambda route: held.append(route))
+    first = context.new_page()
+    media(first, server, big("a.mp4", "b.mp4"), css=CLIP_CSS)
+    waits(first, lambda: len(held) == 2)
+    second = context.new_page()
+    second.goto(first.url)
+    expect(second.locator(LINE)).to_contain_text("Media: 0 of 2", timeout=10_000)
+    second.wait_for_timeout(1000)
+    assert len(held) == 2  # the second tab waits its turn
+    if closes:
+        first.close()
+        waits(second, lambda: len(held) == 4)
+    for route in held[2 if closes else 0 :]:
+        route.continue_()
+    for tab in [second] if closes else [first, second]:
+        plays(tab, "a.mp4")
+        plays(tab, "b.mp4")
+    assert len(held) == (4 if closes else 2)
+    context.close()
+
+
+def test_the_first_stored_clip_asks_to_keep_the_storage(server, browser):  # noqa: F811
+    # Without a worker, which asks too once it holds the client.
+    context = browser.new_context(service_workers="block")
+    context.add_init_script(
+        "navigator.storage.persist = () => {"
+        " window.persists = (window.persists || 0) + 1; return Promise.resolve(true); };"
+    )
+    pg = context.new_page()
+    media(pg, server, big("a.mp4", "b.mp4", "c.mp4"))
+    expect(pg.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    assert pg.evaluate("window.persists") == 1
+    context.close()
+
+
+def test_a_new_version_downloads_only_what_changed(server, page):  # noqa: F811
+    aid = media(page, server, {"a.mp4": clip(1), "b.mp4": clip(2)}, css=CLIP_CSS)
+    expect(page.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    asked = requested(page)
+    source = next(server.root.rglob("artifact.md"))
+    (source.parent / "assets" / "c.mp4").write_bytes(clip(3))
+    source.write_text(videos("b.mp4", "c.mp4"))
+    tool(page, "update", 3, id=aid, revision=1)
+    expect(page.locator(STATUS)).to_have_text("Saved r2", timeout=10_000)
+    plays(page, "c.mp4")
+    plays(page, "b.mp4")
+    assert names(asked) == ["c.mp4"]
+    stored = page.evaluate(
+        """async () => {
+          const s = await %s;
+          const [row] = await s.mdMediaAll();
+          return (await s.mdClipsFor(row.key, row.id)).map((c) => c.sha256).sort();
+        }"""
+        % STORE
+    )
+    assert stored == sorted(hashlib.sha256(clip(n)).hexdigest() for n in (2, 3))
