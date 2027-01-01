@@ -1746,6 +1746,60 @@ def test_a_queue_another_tab_will_not_let_go_is_not_sent(server, browser):  # no
     context.close()
 
 
+NO_LOCKS = "Object.defineProperty(navigator, 'locks', { value: undefined });"
+
+
+@pytest.mark.parametrize("hears", ["going", "gone"])
+def test_without_locks_a_tab_does_not_send_what_went_as_a_message(
+    server,  # noqa: F811
+    browser,  # noqa: F811
+    hears,
+):
+    # Plain http: no tab can ask another for the row, so the one that holds the
+    # Send in memory reads the row before anything leaves. It looks while the
+    # message is going, or, having heard nothing (a frozen tab), after it went.
+    context = browser.new_context()
+    context.add_init_script(NO_LOCKS)
+    net = Net(context)
+    holder = context.new_page()
+    if hears == "gone":
+        holder.add_init_script(DEAF)
+    aid = create(holder, server, FORM, STYLE, PROGRAM)
+    url = holder.url
+    other = elsewhere(browser, context, url)
+    # The read view keeps its card when the session is archived under it.
+    holder.goto(url.replace("#s=", "#read="))
+    expect(form(holder)).to_have_value("2")
+    send_cut(net, holder)
+    close_session(other)
+    if hears == "going":
+        net.restore()
+        online(holder)
+    tab, wire = wired(context, server, url.replace("#s=", "#read="), LostReply)
+    panel = tab.locator(".acard " + PANEL)
+    expect(panel).to_contain_text('"qty": 4')
+    said = tab.locator(".row.user", has_text="Unsent answers")
+    if hears == "going":
+        held_after_reopen(tab, wire, "hold")
+        wait_held(tab, wire)
+        online(holder)
+        holder.evaluate(FLUSH)  # it hears of the reopen: a whole round
+        wire.resume()
+    else:
+        panel.get_by_role("button", name="Send as message").click()
+        expect(said).to_have_count(1, timeout=BACK)
+        unqueued(tab)
+        net.restore()
+        online(holder)
+        holder.evaluate(FLUSH)
+    expect(said).to_have_count(1, timeout=BACK)
+    unqueued(tab)
+    holder.evaluate(FLUSH)  # a round after the message landed
+    expect(sent(tab, aid)).to_have_count(0)
+    other.close()
+    context.close()
+
+
 def test_an_answer_typed_while_the_message_goes_is_kept(server, browser):  # noqa: F811
     context = browser.new_context()
     pg = context.new_page()

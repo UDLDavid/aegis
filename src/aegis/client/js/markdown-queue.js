@@ -178,6 +178,10 @@ export async function sendByHand(row, send) {
     await send(taken, () => landed(taken));
     if (model?.delivered(taken.items)) later = model;
     else await discardUnsent(row.qid);
+    // Without Web Locks a card opened meanwhile has the row under a new name.
+    for (const other of await mdQueueFor(row.key, row.id))
+      if (other.message_nonce === taken.message_nonce && other.qid !== later?.qid)
+        await discardUnsent(other.qid);
   } finally {
     release?.();
     byHand.delete(row.qid);
@@ -671,6 +675,19 @@ async function open(key, id, claimRow) {
     stays("conflict");
     status("Conflict");
   }
+  // Without Web Locks (plain http) no tab can ask for the row, so before
+  // anything leaves: false when it is gone, another tab's now, or it went as a
+  // message. Before a save too, whose write would take the nonce off the row.
+  async function stillOurs() {
+    await written;
+    if (model.memory || tabCopy) return true; // the row was never on the device
+    const kept = (await mdQueueFor(key, id)).find((r) => r.qid === qid);
+    if (!kept) return yieldRow(), false; // not awaited: it waits for this flush
+    if (!kept.message_nonce) return true;
+    message = kept.message_nonce;
+    status(PARKED.unconfirmed);
+    return false;
+  }
   async function drain() {
     busy = true;
     model.waiting = false;
@@ -678,6 +695,7 @@ async function open(key, id, claimRow) {
     const ask = (op, params) => call(key, op, { ...params, artifact_id: id });
     try {
       while (draft.pending.length) {
+        if (!navigator.locks && !(await stillOurs())) return;
         const item = draft.pending[0];
         status(item.nonce ? "Sending…" : "Saving…");
         const base = { revision: draft.revision, version: draft.version };
