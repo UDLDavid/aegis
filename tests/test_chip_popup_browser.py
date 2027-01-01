@@ -337,6 +337,27 @@ def test_the_caret_returns_to_the_box(server, client):
     assert client.box() == "hello1234 world"
 
 
+@pytest.mark.parametrize("answer", [".cancel", ".ok"])
+def test_text_typed_over_an_open_popup_keeps_the_caret(server, handheld, answer):
+    """On touch the box keeps its keys while the popup is open, so the caret to
+    go back to is where that typing left it, not where the chip found it."""
+    pg = handheld.pg
+    handheld.session(server.url)
+    pg.fill("#input", "hello ")
+    handheld.caret(6)
+    handheld.open("effort")
+    pg.keyboard.type("wor")
+    handheld.open("perm")  # a second chip takes over the first one's caret
+    pg.keyboard.type("ld")
+    handheld.press(handheld.row("full"))
+    pg.wait_for_selector(ASKING)
+    handheld.press(f"#dialog {answer}")
+    pg.wait_for_selector("#dialog", state="hidden")
+    assert handheld.focused() == "input"
+    pg.keyboard.type("!")
+    assert handheld.box() == "hello world!"
+
+
 def test_the_box_gets_no_focus_it_did_not_have(server, client):
     pg = client.pg
     first = client.session(server.url)

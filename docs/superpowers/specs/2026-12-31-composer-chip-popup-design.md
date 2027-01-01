@@ -46,7 +46,7 @@ stay in sight and in reach.
 |---|---|---|
 | model | the models `/model` completes, with the same notes | a filter line on top |
 | effort | the levels the session's current model takes, as `/effort` completes them | |
-| permission | `read`, `write`, `auto`, `full` | `full` asks first |
+| permission | `read`, `write`, `full`, `auto`, in the order `/permission` completes them | `full` asks first |
 
 The row of the current value is marked. A model typed in the filter that no row
 names gets a row of its own, for a full model id the list does not show. The

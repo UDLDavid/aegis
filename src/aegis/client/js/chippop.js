@@ -81,6 +81,12 @@ export class ChipPop {
     return [i.selectionStart, i.selectionEnd, i.selectionDirection];
   }
 
+  // Where the box's caret goes back to: where it is while the box has the focus
+  // (touch, where typing goes on under the popup), else where it was left.
+  caret() {
+    return this.now && this.focused() !== this.input ? this.now.sel : this.selection();
+  }
+
   // `chip`'s popup, or closed if it is the one open. Another chip's replaces
   // it and inherits whether the box had the focus.
   toggle(chip, cmd) {
@@ -88,7 +94,7 @@ export class ChipPop {
     const session = this.meta();
     if (!session) return;
     const had = this.now ? this.now.had : this.focused() === this.input;
-    const sel = this.now ? this.now.sel : this.selection();
+    const sel = this.caret();
     this.close();
     this.opening();
     const now = (this.now = { chip, cmd, session, had, sel, catalog: null });
@@ -232,7 +238,8 @@ export class ChipPop {
   }
 
   async askFull(line) {
-    const { session, had, sel } = this.now;
+    const { session, had } = this.now;
+    const sel = this.caret();
     this.close();
     const question = (this.asking = { dropped: false });
     const yes = await ask(this.t("chippop.askFull"), { ok: this.t("dialog.ok"), cancel: this.t("dialog.cancel"), root: rootOf(this.host) });
