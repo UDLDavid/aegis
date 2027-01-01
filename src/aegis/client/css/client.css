@@ -1261,6 +1261,11 @@
 .aegis .acard .done{padding:10px 12px;color:var(--muted);font-family:var(--font-chrome);font-size:12.5px;border-top:1px solid var(--rule)}
 .aegis :is(.acard,.docked,.viewer) .refused{padding:8px 12px;color:var(--err);background:var(--err-bg);font-family:var(--font-chrome);font-size:12.5px;border-top:1px solid var(--rule);overflow-wrap:anywhere}
 .aegis :is(.acard,.docked,.viewer) .unsynced{padding:8px 12px;color:var(--ink);background:var(--accent-soft);font-family:var(--font-chrome);font-size:12.5px;border-top:1px solid var(--rule);overflow-wrap:anywhere}
+/* Markdown answers that could not be sent (#1312), in a card, a stage or a dialog. */
+.aegis .unsent{padding:10px 12px;color:var(--ink);background:var(--accent-soft);font-family:var(--font-chrome);font-size:12.5px;border-top:1px solid var(--rule);overflow-wrap:anywhere;min-width:0}
+.aegis .unsent pre{max-height:14em;overflow:auto;white-space:pre-wrap;margin:8px 0;padding:8px;background:var(--surface);border-radius:var(--r);font-family:var(--font-mono);text-align:left}
+.aegis .unsent-acts{display:flex;flex-wrap:wrap;gap:8px}
+.aegis .unsent-error:not(:empty){margin-top:8px;color:var(--err)}
 .aegis .acard[data-status=submitted] .fbar>.ic{color:var(--ok)}
 .aegis .fbar .btn.icon{padding:5px 7px}
 .aegis .fcard>.held{padding:10px 12px;color:var(--faint);font-family:var(--font-chrome);font-size:12.5px;border-top:1px solid var(--rule)}

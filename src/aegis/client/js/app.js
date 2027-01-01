@@ -372,7 +372,9 @@ artifacts.setup({
   key: () => app.state.shown,
   point: (frame, params) => pagePoint(frame, params),
   dictation: () => dictation.engine,
-  toast: (message) => toast(message, { kind: "error" }),
+  toast: (message, options = { kind: "error" }) => toast(message, options),
+  drop: () => app.conn.drop(),
+  go: (hash) => go(hash),
   waitOnline: () => waitOnline(),
   local: (key) => !app.forKey(key).server,
   confirmVersion: (details) => untestedAsk(details),
@@ -1075,6 +1077,8 @@ function sessionHandlers(server) {
       outbox.flushNow((key) => app.forKey(key).server === server);
       // And so does what a page saved with aegis.state while it was out of reach.
       artifacts.flushPages((key) => app.forKey(key).server === server);
+      // And the answers and Sends a Markdown page could not deliver.
+      artifacts.flushMarkdown((key) => app.forKey(key).server === server);
     },
     (ops) => {
       for (const op of ops) {
@@ -1083,6 +1087,8 @@ function sessionHandlers(server) {
           const prev = app.state.sessions.get(w.key);
           if (!prev) setChanged = true;
           app.state.sessions.set(w.key, w);
+          // Perhaps reopened: its Markdown pages and what they owe try again.
+          if (!prev) artifacts.flushMarkdown((key) => key === w.key);
           // The mount's working transition (m1): a full layout reports
           // turnStart/turnEnd for every session it knows (m6).
           app.noteTurn(w.key, prev, w);

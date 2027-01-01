@@ -28,13 +28,17 @@ snapshot and agree on the result before publishing against the new base.
 In the card, Interactive runs the JS file. Rich Edit and Source edit the
 same draft and save silently. A conflict displays both versions. Keep mine
 retries your draft against the version shown. Use published discards your
-local queue, including pending sends. Keep the tab open until the save
-finishes. Reloading that tab recovers the queue.
+local queue, including pending sends.
 
 When the agent publishes, a clean card refreshes automatically. A focused
 editor keeps your place and offers **Load published**. If a conflict changes a queued
 send, use **Discard send**, check the result, select any attachment again
-and press **Send to Agent** to authorize a new message.
+and press **Send to Agent** to authorize a new message. Any Send that was
+refused offers **Discard send** too.
+
+**Send to Agent** sends the page as you see it. If the agent has published, or
+another device has answered, since the version on your screen, it asks as for
+any conflict instead of sending the older one.
 
 In Interactive, use `aegis.ready(({state, theme}) => { … })` for startup,
 `aegis.state({response: {qty: 4}, view: {sort: "qty"}})` for a silent save
@@ -61,6 +65,43 @@ the specified revision if you need the exact files.
 
 Use `artifact_close` with the id to end editing. Show on the closed card
 reveals the saved document and links to download each source file.
+
+## Markdown pages with no connection
+
+Answers, edits and a pressed Send wait on the device, not in the tab: you may
+close the tab or the app. The card says "On this device" or "Send queued on
+this device", and they go out by themselves when the server answers again,
+with aegis open on any screen; with the app closed they go out when you open
+it. A toast says "Sent:" for a Send that arrived while its card was not on
+screen, and "needs you" with **Open** for one that has to ask. A second press
+of Send with nothing new goes out once.
+
+A page you have opened on this device before also opens with no connection,
+from its last copy ("Saved copy r1 · no connection"), and asks if your answers
+no longer fit what the agent published meanwhile. The device keeps the fifty
+pages opened last. One never opened here says so and opens on return. If the
+device cannot store (private mode, no space), the card says so: stay connected
+until your answers are sent.
+
+If the page was closed, or the session archived or removed, before your answers
+went out, they are not thrown away. The card shows them under "Not sent" with
+**Copy**, **Send as message** and **Discard**; Send as message puts them in the
+session as your own message, reopening an archived one. Reopening the session
+yourself sends them as they were. Answers for a session that no longer exists
+open from their toast, with Copy and Discard.
+
+Once you press **Send as message**, reopening the session no longer sends those
+answers by itself: the message may already have arrived. If no answer came back
+the card says "Not confirmed"; press the button again, and it arrives once.
+Answers you type while it goes are not part of it and stay queued. With the page
+open in another tab, that tab hands the answers over first; if it does not, the
+button says so and sends nothing. Over plain HTTP a tab cannot be asked: it sees
+that the answers went as a message and does not send them.
+
+Only the server accepting your answers, or you, removes them from the device:
+**Send as message** and **Discard** on that panel, **Use published** on a
+conflict and **Discard send** on a refused Send. The last two delete what they
+name without sending it.
 
 ## Example form
 
@@ -137,7 +178,7 @@ state is kept, as for any save, and a page that has been answered or closed
 drops it. Submitting, emitting and uploading still need the connection: they
 say so on the card and the person tries again. A page can ignore all this and
 still keep its work. The same holds for a page open in the viewer or a pane,
-and Canvas documents keep their own queue (see Edit and send).
+and Canvas and Markdown documents keep their own queue (see Edit and send).
 
 ## Send a file instead
 

@@ -198,6 +198,30 @@ def record(db, revision, value):
     return interaction(db)
 
 
+def authorizes(db, binding, value):
+    """A queued Send can follow a person's save of a table, including a partial
+    step on the way to a repair. Never authorize a state reset."""
+    return binding and (
+        value is not None or db.execute("SELECT 1 FROM table_repair").fetchone()
+    )
+
+
+def replayed(db, base, files, version, prior):
+    """The answer the person's save of `files` on (base, version) already got,
+    while that save is still the last thing to have happened: its reply was lost
+    and the browser sent it again. None once anything has followed it."""
+    latest = db.execute(
+        "SELECT revision,md,css,js,author FROM sources ORDER BY revision DESC LIMIT 1"
+    ).fetchone()
+    if latest != (base + 1, *[files[k] for k in FILES], "person"):
+        return None
+    if prior["version"] != (version + 1 if version else 0):
+        return None
+    if prior["version"] and authorizes(db, binding_for(db), prior["state"]):
+        return prior | dict(reconciled=True)
+    return prior
+
+
 def publish(session, a, base, files=None, version=None, *, table=None):
     if base is None:
         raise OpError("bad_revision", "Specify the Markdown base revision")
@@ -223,7 +247,14 @@ def publish(session, a, base, files=None, version=None, *, table=None):
         ).fetchone()[0]
         prior = current_interaction(db, a)
         if current != base or (version is not None and prior["version"] != version):
-            return dict(error="conflict", base=base, current=current)
+            again = (
+                replayed(db, base, files, version, prior)
+                if author == "person"
+                else None
+            )
+            if again is None:
+                return dict(error="conflict", base=base, current=current)
+            return dict(id=a.id, revision=base + 1, **again)
         if table is not None:
             db.execute("CREATE TABLE table_policy (binding TEXT)")
             db.execute(
@@ -235,11 +266,7 @@ def publish(session, a, base, files=None, version=None, *, table=None):
             old = snapshot(db, a)
             value = reconcile(db, binding, old, files, prior["state"])
             prior = record(db, base + 1, value)
-            # A queued Send can follow this local save, including a partial
-            # step on the way to a repair. Never authorize a state reset.
-            if binding and (
-                value is not None or db.execute("SELECT 1 FROM table_repair").fetchone()
-            ):
+            if authorizes(db, binding, value):
                 prior["reconciled"] = True
         elif not base and a.state is not None:
             prior = record(db, 1, a.state)
@@ -350,29 +377,63 @@ def accept(store, nonce):
     )
 
 
+def receipt_for(store, p):
+    """The receipt this request's nonce already has, or None. A nonce that
+    names other content is refused."""
+    row = store.execute(
+        "SELECT receipt,accepted FROM sends WHERE nonce=?", (p.nonce,)
+    ).fetchone()
+    if not row:
+        return None
+    receipt = json.loads(row[0])
+    if any(receipt[k] != v for k, v in p.model_dump(exclude={"log_id"}).items()):
+        raise OpError("nonce_conflict", "That request already names different content")
+    return receipt | dict(accepted=bool(row[1]))
+
+
+def delivered(session, p):
+    with receipts(session) as store:
+        receipt = receipt_for(store, p)
+    return receipt if receipt and receipt["accepted"] else None
+
+
+def archived_receipt(state_root, p):
+    """The accepted receipt of this Send in an archived session, or None. It
+    only reads: a session that never sent gets no file."""
+    path = state_root / "markdown" / p.log_id / "receipts.db"
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path)) as store:
+        try:
+            receipt = receipt_for(store, p)
+        except OpError:  # the nonce names other content: nothing to answer
+            return None
+    return receipt if receipt and receipt["accepted"] else None
+
+
 def reserve(session, a, p):
     # The ordinary message lane scopes nonces to the session, not the card.
     with receipts(session) as store:
         # Reservations now run in worker threads. A concurrent retry must
         # observe the first receipt before deciding whether to insert.
         store.execute("BEGIN IMMEDIATE")
-        row = store.execute(
-            "SELECT receipt,accepted FROM sends WHERE nonce=?", (p.nonce,)
-        ).fetchone()
-        if row:
-            receipt = json.loads(row[0])
-            if any(
-                receipt[k] != v for k, v in p.model_dump(exclude={"log_id"}).items()
-            ):
-                raise OpError(
-                    "nonce_conflict", "That request already names different content"
-                )
-            return receipt | dict(accepted=bool(row[1]))
+        if receipt := receipt_for(store, p):
+            return receipt
         previous = store.execute(
             "SELECT receipt FROM sends WHERE accepted AND artifact=? ORDER BY rowid DESC LIMIT 1",
             (a.id,),
         ).fetchone()
         with database(path_for(session, a)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            # The page or its answers moved since the person pressed Send: they
+            # choose, as for a save. Nothing is reserved, and a retry of a Send
+            # that has a receipt was answered above.
+            latest = snapshot(db, a)["revision"]
+            if (p.revision, p.version) != (
+                latest,
+                current_interaction(db, a)["version"],
+            ):
+                return dict(error="conflict")
             receipt = freeze(db, a, p, json.loads(previous[0]) if previous else None)
         store.execute(
             "INSERT INTO sends VALUES(?,?,?,?,0)",
@@ -422,9 +483,23 @@ def register(app):
 
     @app.registry.op("markdown.send", Send, names=(("log_id", "session"),))
     async def send(p: Send, caller):
-        session, a = resolve(app, p)
+        if p.log_id in app.sessions.archived:
+            # A Send whose reply was lost, asked again after the archive, still
+            # hears that it arrived. Nothing is reserved or delivered there;
+            # without a receipt, resolve() refuses it as `archived`.
+            if receipt := await asyncio.to_thread(
+                archived_receipt, app.roots.state_root, p
+            ):
+                return receipt
+        session, a = resolve(app, p, reading=True)
+        if a.status != "live":
+            # A Send whose reply was lost, asked again after the page closed,
+            # still hears that it arrived. Nothing new is reserved there.
+            if receipt := await asyncio.to_thread(delivered, session, p):
+                return receipt
+            raise OpError("not_live", f"{a.id} is {a.status}")
         receipt = await asyncio.to_thread(reserve, session, a, p)
-        if receipt["accepted"]:
+        if receipt.get("error") or receipt["accepted"]:
             return receipt
 
         async def deliver():

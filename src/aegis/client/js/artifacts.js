@@ -25,6 +25,12 @@
 import { canvasOf, setupCanvas } from "./canvas-doc.js";
 import { stageFile } from "./attach.js";
 import { pageStateAll, pageStateDrop, pageStatePut } from "./devicestore.js";
+import {
+  PARKED, UNREACHED, flushQueues, sending, setupQueues, unsentFor,
+} from "./markdown-queue.js";
+import { unsentPanel } from "./markdown-unsent.js";
+import { cancelAsk, choose } from "./dialog.js";
+import { markNeedsNet } from "./net.js";
 import { icon } from "./glyphs.js";
 
 const VARS = ["--bg", "--ink", "--accent", "--accent-soft", "--on-accent", "--surface", "--raised",
@@ -51,8 +57,6 @@ function inOrder(id, fn) {
   return next;
 }
 
-// Codes that mean the server was out of reach, not that it refused the state.
-const UNREACHED = new Set(["offline", "server_offline", "timeout"]);
 const unsent = new Map(); // artifact id -> {key, state, n, kept}: the page's latest state the server lacks
 let saves = 0;
 // The records an earlier page left on the device, kept until they are sent.
@@ -100,14 +104,41 @@ let keyNow = () => null; // the session on screen, read when a message arrives
 let point = () => {}; // (frame, params): a page's gesture, for the host to draw
 let dictationOf = () => null; // app.js's Dictation
 let toast = () => {};
+let drop = () => {}; // give up on a socket that stalls (protocol.js)
+let go = () => {}; // show another address of the app
 let waitOnline = async () => {};
 let local = () => true; // the key's session is on this server, not a linked one
+// A socket that stalls without closing answers nothing and keeps a queue
+// waiting on it: drop it, so the queue goes out again. The size term lets a
+// slow link that is still moving a page finish. A Send or a reopen may also just
+// take long, while its session starts again: it costs one socket, not one every
+// 10 s.
+const dropped = new Set(); // Sends and reopens a socket was already dropped for
+const WRITES = new Set([
+  "markdown.state", "markdown.save", "markdown.send", "session.send", "session.reopen",
+]);
+const STALL_MS = 10000;
+function queueCall(key, op, params) {
+  const reply = call(op, params, key);
+  if (!WRITES.has(op)) return reply;
+  const once = params?.nonce ?? (op === "session.reopen" ? `reopen ${key}` : undefined);
+  if (dropped.has(once)) return reply;
+  const late = setTimeout(() => {
+    if (once) dropped.add(once);
+    drop();
+  }, STALL_MS + JSON.stringify(params ?? {}).length / 4);
+  return reply.finally(() => clearTimeout(late));
+}
+
 export function setup(opts) {
   dictationOf = opts.dictation ?? dictationOf;
   toast = opts.toast ?? toast;
+  drop = opts.drop ?? drop;
+  go = opts.go ?? go;
   waitOnline = opts.waitOnline ?? waitOnline;
   local = opts.local ?? local;
   call = opts.call; // (op, params, key) -> Promise; key names the session
+  setupQueues({ call: queueCall, changed: redrawUnsent });
   entryOf = opts.entry;
   keyNow = opts.key;
   setupCanvas(call, keyNow, waitOnline, opts.confirmVersion);
@@ -452,13 +483,121 @@ function showRefused(frame, refused) {
 // entries.js asks, through a DOM event, for a state push on a frame it kept.
 document.addEventListener("aegis:state", (ev) => notify(ev.target, "aegis/state", { state: ev.detail }));
 
-export function markdownStage(stage, id) {
-  const key = keyNow();
-  const invoke = (op, params) => call(op, {...params, artifact_id:id}, key);
+// Markdown cards that could not open: no connection and no copy here, or an
+// archived session.
+const stranded = new Map(); // stage -> {id, key}
+
+export function markdownStage(stage, id, key = keyNow()) {
   import("./markdown-card.js")
-    .then(({mountMarkdown}) => mountMarkdown(stage, "aegis.md."+key+"."+id, invoke,
+    .then(({mountMarkdown}) => mountMarkdown(stage, key, id,
       file => stageFile((op, params) => call(op, params, key), waitOnline, file, file.name)))
-    .catch(error => { stage.textContent = error.message; });
+    .catch(error => {
+      stage.textContent = error.message;
+      if (UNREACHED.has(error.code) || error.code === "archived") stranded.set(stage, { id, key });
+      // The card still says live: its session was archived under it.
+      if (error.code === "archived") {
+        stage.replaceChildren();
+        unsentAnswers(stage, id, key, { reason: "archived", none: error.message });
+      }
+    });
+}
+
+// The places on screen that list a page's unsent answers, redrawn as the queues
+// change.
+const lists = new Set(); // WeakRef of each
+
+// Put into `card` the answers of page `id` that it cannot take. `reason` says
+// which of the page's rows to list: "closed" (an ended card) every row that is
+// stuck, "archived" every row, "missing" those, null (a card still live) the
+// ones the queue parked or left unconfirmed. `none` is the text shown when
+// nothing waits.
+export function unsentAnswers(card, id, key = keyNow(), { reason = "closed", none = "", done } = {}) {
+  const list = document.createElement("div");
+  list.unsent = { id, key, reason, none, done };
+  card.append(list);
+  lists.add(new WeakRef(list));
+  drawUnsent(list);
+}
+
+function redrawUnsent() {
+  for (const ref of lists) {
+    const list = ref.deref();
+    if (list) drawUnsent(list);
+    else lists.delete(ref);
+  }
+}
+
+async function drawUnsent(list) {
+  const { id, key, reason, none, done } = list.unsent;
+  const turn = (list.turn = (list.turn ?? 0) + 1);
+  const listed = {
+    closed: (row) => row.why,
+    archived: () => true,
+    missing: (row) => row.why === "missing",
+  }[reason] ?? ((row) => row.message_nonce || Object.hasOwn(PARKED, row.why));
+  const rows = (await unsentFor(key, id)).filter(listed);
+  if (list.turn !== turn) return; // a newer draw is under way
+  const before = [...list.children];
+  const panels = rows.map((row) => {
+    const why = reason ?? row.why;
+    // On a live card, a message no one confirmed says so, once it is not going.
+    const says = reason ?? (row.message_nonce && !sending(row.qid) ? "unconfirmed" : row.why);
+    // A panel whose answers are the same stays, with what it last said.
+    const shows = JSON.stringify([row.qid, why, row.draft]);
+    const kept = before.find((panel) => panel.shows === shows);
+    if (kept) {
+      kept.querySelector(".unsent-why").textContent = PARKED[says] ?? PARKED.unconfirmed;
+      return kept;
+    }
+    const panel = unsentPanel(row, {
+      why,
+      call: queueCall, // a stalled socket is dropped, and the press can be repeated
+      done: (how) => {
+        done?.(how);
+        if (how === "sent" && why === "archived") go(`#s=${key}`); // it is open again
+      },
+    });
+    panel.shows = shows;
+    panel.querySelector(".unsent-why").textContent = PARKED[says] ?? PARKED.unconfirmed;
+    return panel;
+  });
+  if (panels.length !== before.length || panels.some((panel, i) => panel !== before[i]))
+    list.replaceChildren(...panels);
+  if (!panels.length) list.textContent = none;
+  markNeedsNet(list);
+}
+
+// A page whose session is gone has no card: its answers open in a dialog.
+function showMissing(key, id) {
+  const body = document.createElement("div");
+  unsentAnswers(body, id, key, { reason: "missing", done: (how) => how === "discarded" && cancelAsk() });
+  choose("Answers that could not be sent", body, [{ label: "Close", value: "close" }]);
+}
+
+// As flushPages, for Markdown pages: the sessions `own` accepts are reachable,
+// so cards that could not open try again and what is queued goes out.
+export async function flushMarkdown(own = () => true) {
+  for (const [stage, { id, key }] of [...stranded]) {
+    if (!own(key)) continue;
+    stranded.delete(stage);
+    if (!stage.isConnected) continue;
+    stage.replaceChildren();
+    markdownStage(stage, id, key);
+  }
+  const { sent, asks } = await flushQueues(own);
+  for (const { title } of sent) toast(`Sent: ${title}`, { kind: "info" });
+  for (const { title, key, id, why } of asks)
+    toast(`${title} needs you: its answers were not sent`, {
+      kind: "info",
+      ms: Infinity,
+      action: {
+        label: "Open",
+        run: () => {
+          if (why === "missing") showMissing(key, id);
+          else go(why === "archived" ? `#read=${key}` : `#s=${key}`);
+        },
+      },
+    });
 }
 
 // Ended documents have no executable bridge or editor. Keep the saved

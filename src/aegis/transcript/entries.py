@@ -664,6 +664,10 @@ class Fold:
         kind = rec.get("kind")
         if kind == "realtime_held":
             return self._upsert(self._voice_row(rec["realtime"], ts, "held"))
+        if kind == "send_failed":
+            # The send before it never reached the agent (session._send).
+            self.canvas_receipts.discard(rec.get("canvas_nonce"))
+            return []
         if kind == "send":
             if nonce := rec.get("canvas_nonce"):
                 self.canvas_receipts.add(nonce)

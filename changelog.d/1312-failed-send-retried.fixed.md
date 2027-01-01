@@ -1,0 +1,1 @@
+- **A Send that failed is delivered when pressed again.** When the agent's process could not take a Send from a Markdown page or a canvas, the next press answered success without delivering it (#1312).
