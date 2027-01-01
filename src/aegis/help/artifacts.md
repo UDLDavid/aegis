@@ -95,7 +95,8 @@ answers by itself: the message may already have arrived. If no answer came back
 the card says "Not confirmed"; press the button again, and it arrives once.
 Answers you type while it goes are not part of it and stay queued. With the page
 open in another tab, that tab hands the answers over first; if it does not, the
-button says so and sends nothing.
+button says so and sends nothing. Over plain HTTP a tab cannot be asked: it sees
+that the answers went as a message and does not send them.
 
 Only the server accepting your answers, or you, removes them from the device:
 **Send as message** and **Discard** on that panel, **Use published** on a

@@ -1907,7 +1907,10 @@ Send as message takes the row from whichever tab owns it (asked over the
 with the message's nonce. While it is marked nothing else sends it, since the
 message may have arrived with its reply lost; new answers drop the mark. The
 nonce goes in the transcript (`session.send` with `canvas`), so a press after a
-server restart is still one message.
+server restart is still one message. A delivery that fails is recorded too
+(`send_failed`), and its nonce is no receipt: the next press delivers. Without
+Web Locks no tab can be asked, so a queue reads its row before anything leaves,
+and sends nothing when the row is gone or marked.
 
 Two server answers make a resent queue safe. `markdown.save` answers the same
 person's save, sent again on the same base while nothing has followed it, as
