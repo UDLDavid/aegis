@@ -7,7 +7,14 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import expect
 
-from .test_artifact_autosave_browser import capture, click, create, replace, tool
+from .test_artifact_autosave_browser import (
+    capture,
+    click,
+    create,
+    queued,
+    replace,
+    tool,
+)
 from .test_artifact_bridge_browser import FORM, PROGRAM, STYLE, form
 from .test_artifact_delivery_browser import read_revision
 from .test_browser import browser, page, server, turns_done  # noqa: F401
@@ -97,9 +104,7 @@ def test_gesture_keeps_earlier_files_through_conflict(server, page):  # noqa: F8
     field = form(page)
     field.fill("4")
     field.press("Alt+Enter")
-    page.wait_for_function(
-        "() => Object.values(sessionStorage).some(v=>v.includes('nonce'))"
-    )
+    queued(page, "nonce")
     publish(page, server, aid, "css", STYLE + " p{}")
     expect(field).to_have_value("4")
     wire.resume()

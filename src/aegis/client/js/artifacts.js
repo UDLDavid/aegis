@@ -25,6 +25,7 @@
 import { canvasOf, setupCanvas } from "./canvas-doc.js";
 import { stageFile } from "./attach.js";
 import { pageStateAll, pageStateDrop, pageStatePut } from "./devicestore.js";
+import { setupQueues } from "./markdown-queue.js";
 import { icon } from "./glyphs.js";
 
 const VARS = ["--bg", "--ink", "--accent", "--accent-soft", "--on-accent", "--surface", "--raised",
@@ -108,6 +109,7 @@ export function setup(opts) {
   waitOnline = opts.waitOnline ?? waitOnline;
   local = opts.local ?? local;
   call = opts.call; // (op, params, key) -> Promise; key names the session
+  setupQueues({ call: (key, op, params) => call(op, params, key) });
   entryOf = opts.entry;
   keyNow = opts.key;
   setupCanvas(call, keyNow, waitOnline, opts.confirmVersion);
@@ -454,9 +456,8 @@ document.addEventListener("aegis:state", (ev) => notify(ev.target, "aegis/state"
 
 export function markdownStage(stage, id) {
   const key = keyNow();
-  const invoke = (op, params) => call(op, {...params, artifact_id:id}, key);
   import("./markdown-card.js")
-    .then(({mountMarkdown}) => mountMarkdown(stage, "aegis.md."+key+"."+id, invoke,
+    .then(({mountMarkdown}) => mountMarkdown(stage, key, id,
       file => stageFile((op, params) => call(op, params, key), waitOnline, file, file.name)))
     .catch(error => { stage.textContent = error.message; });
 }

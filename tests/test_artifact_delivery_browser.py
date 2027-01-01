@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import expect
 from .test_browser import browser, page, server, turns_done  # noqa: F401
-from .test_artifact_autosave_browser import create, click, replace, tool
+from .test_artifact_autosave_browser import click, create, queued, replace, tool
 from .test_artifact_bridge_browser import FORM, PROGRAM, STYLE, form
 
 pytestmark = [pytest.mark.browser, pytest.mark.slow]
@@ -97,9 +97,7 @@ def test_retry(server, page, shortcut):  # noqa: F811
     turns_done(page, 3)
     click(page, "Interactive")
     form(page).fill("7")
-    page.wait_for_function(
-        "() => Object.values(sessionStorage).some(v=>v.includes('\"qty\":7'))"
-    )
+    queued(page, '"qty":7')
     assert len(fault.calls) == 1
     server.stop()
     server.start()
@@ -155,9 +153,7 @@ def test_pending_and_failed_save(server, page, source):  # noqa: F811
     else:
         form(page).fill("4")
     click(page, "Send to Agent")
-    page.wait_for_function(
-        "() => Object.values(sessionStorage).some(v=>v.includes('nonce'))"
-    )
+    queued(page, "nonce")
     assert not fault.calls
     fault.fail()
     expect(page.locator(".markdown-stage [role=status]")).to_contain_text(

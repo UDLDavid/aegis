@@ -1,12 +1,30 @@
 """Markdown pages that open offline and keep their answers (#1312)."""
 
-import pytest
+import json
+import sqlite3
+from contextlib import closing
 
+import pytest
+from playwright.sync_api import expect
+
+from .test_artifact_autosave_browser import (
+    click,
+    create,
+    queued,
+    replace,
+    unqueued,
+    until,
+)
+from .test_artifact_bridge_browser import FORM, PROGRAM, STYLE, form
 from .test_browser import browser, page, server  # noqa: F401
+from .test_markdown_conflicts_browser import Hold, publish
 
 pytestmark = [pytest.mark.browser, pytest.mark.slow]
 
 STORE = "import('/static/js/devicestore.js')"
+QUEUE = "import('/static/js/markdown-queue.js')"
+STATUS = ".markdown-stage [role=status]"
+NO_STORE = "Object.defineProperty(window, 'indexedDB', { value: undefined });"
 
 
 def home(pg, srv):
@@ -136,13 +154,13 @@ def test_the_store_works_once_a_blocking_tab_lets_go(server, browser):  # noqa: 
     )
     assert first is False
     holder.evaluate("() => window.held.close()")
-    tab.wait_for_function(
+    until(
+        tab,
         """async () => {
       const s = await %s;
       return s.mdQueuePut(%s);
     }"""
         % (STORE, ROW),
-        timeout=5000,
     )
     context.close()
 
@@ -166,3 +184,247 @@ def test_the_device_keeps_the_fifty_pages_opened_last(server, page):  # noqa: F8
     assert got["second"]["revision"] == 1
     assert got["last"]["revision"] == 50 and got["last"]["opened_at"]
     assert [r["qid"] for r in got["queue"]] == ["q1"]
+
+
+def last_answer(srv, aid):
+    (store,) = srv.root.glob(f".aegis/state/markdown/*/{aid}.db")
+    with closing(sqlite3.connect(store)) as db:
+        (value,) = db.execute(
+            "SELECT value FROM interactions ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+    return json.loads(value)["response"]
+
+
+def rows(pg):
+    return pg.evaluate("async () => (await %s).mdQueueAll()" % STORE)
+
+
+class LostReply:
+    """Forward one call, swallow its reply and drop the socket: the server has
+    saved, and the page does not know."""
+
+    def __init__(self, pg):
+        self.op = None
+        pg.route_web_socket("**/ws", self.route)
+
+    def route(self, ws):
+        upstream = ws.connect_to_server()
+        lost = None
+
+        def request(raw):
+            nonlocal lost
+            m = json.loads(raw)
+            if self.op and m.get("op") == self.op:
+                lost, self.op = m["id"], None
+            upstream.send(raw)
+
+        def reply(raw):
+            m = json.loads(raw)
+            if m.get("t") == "reply" and m.get("id") == lost:
+                ws.close()
+                return
+            ws.send(raw)
+
+        ws.on_message(request)
+        upstream.on_message(reply)
+
+
+def test_a_pending_answer_survives_a_closed_tab(server, browser):  # noqa: F811
+    # One explicit context: browser.new_page() would take its storage with it.
+    context = browser.new_context()
+    first = context.new_page()
+    wire = Hold(first)
+    aid = create(first, server, FORM, STYLE, PROGRAM)
+    wire.op = "markdown.state"
+    form(first).fill("4")
+    queued(first, '"qty":4')
+    url = first.url
+    first.close()
+    tab = context.new_page()
+    tab.goto(url)
+    expect(form(tab)).to_have_value("4")
+    unqueued(tab)
+    assert last_answer(server, aid) == {"qty": 4}
+    context.close()
+
+
+def test_a_reply_lost_after_the_save_is_not_a_conflict(server, page):  # noqa: F811
+    wire = LostReply(page)
+    create(page, server, FORM, STYLE, PROGRAM)
+    wire.op = "markdown.state"
+    form(page).fill("4")
+    expect(page.locator(STATUS)).to_contain_text("Save failed")
+    page.reload()
+    expect(page.locator(STATUS)).to_have_text("Saved r1")
+    expect(page.locator(".markdown-conflict")).to_have_count(0)
+    expect(form(page)).to_have_value("4")
+    unqueued(page)
+    click(page, "Source")
+    wire.op = "markdown.save"
+    replace(page, "md", FORM.replace("Cafe", "Later"))
+    expect(page.locator(STATUS)).to_contain_text("Save failed")
+    page.reload()
+    expect(page.locator(STATUS)).to_have_text("Saved r2")
+    expect(page.locator(".markdown-conflict")).to_have_count(0)
+    unqueued(page)
+
+
+@pytest.mark.parametrize("stores", [True, False])
+def test_the_queue_an_older_build_left_is_taken_over(server, page, stores):  # noqa: F811
+    # With stores False the device refuses the row, as while a tab on an older
+    # build holds the database: the queue still goes out from where it is.
+    wire = Hold(page)
+    aid = create(page, server, FORM, STYLE, PROGRAM)
+    wire.op = "markdown.state"
+    form(page).fill("4")
+    queued(page, '"qty":4')
+    # Turn the row into what the older build would have left in this tab.
+    name = page.evaluate(
+        """async () => {
+      const s = await %s;
+      const [row] = await s.mdQueueAll();
+      const name = `aegis.md.${row.key}.${row.id}`;
+      sessionStorage.setItem(name, JSON.stringify(row.draft));
+      await s.mdQueueDrop(row.qid);
+      return name;
+    }"""
+        % STORE
+    )
+    if not stores:
+        page.add_init_script(NO_STORE)
+    page.reload()
+    expect(page.locator(STATUS)).to_have_text("Saved r1")
+    expect(form(page)).to_have_value("4")
+    assert last_answer(server, aid) == {"qty": 4}
+    page.wait_for_function("name => sessionStorage.getItem(name) === null", arg=name)
+
+
+def test_an_older_queue_is_split_at_the_last_dot(server, page):  # noqa: F811
+    # A linked server's name is part of the session key, and may hold dots.
+    home(page, server)
+    page.evaluate(
+        """() => sessionStorage.setItem('aegis.md.my.box:s1.art-1',
+          JSON.stringify({ pending: [{ value: 1 }] }))"""
+    )
+    page.reload()
+    page.wait_for_selector("#a2[data-view=fleet]")
+    got = page.evaluate(
+        """async () => {
+      await (await %s).openQueue('none', 'art-0').catch(() => {});
+      return (await (await %s).mdQueueAll()).map((r) => [r.key, r.id]);
+    }"""
+        % (QUEUE, STORE)
+    )
+    assert got == [["my.box:s1", "art-1"]]
+
+
+def test_a_queue_that_would_not_open_is_tried_again(server, page):  # noqa: F811
+    home(page, server)
+    got = page.evaluate(
+        """async () => {
+      const q = await %s;
+      const first = q.openQueue('none', 'art-0');
+      const shared = q.openQueue('none', 'art-0') === first;
+      await first.catch(() => {});
+      const second = q.openQueue('none', 'art-0');
+      second.catch(() => {});
+      return { shared, again: second !== first };
+    }"""
+        % QUEUE
+    )
+    assert got == {"shared": True, "again": True}
+
+
+def test_a_device_that_cannot_store_still_sends(server, browser):  # noqa: F811
+    context = browser.new_context()
+    context.add_init_script(NO_STORE)
+    pg = context.new_page()
+    create(pg, server, FORM, STYLE, PROGRAM)
+    form(pg).fill("4")
+    click(pg, "Send to Agent")
+    expect(pg.locator(STATUS)).to_contain_text("Accepted")
+    expect(pg.locator(".markdown-stage")).to_contain_text(
+        "This device cannot keep your answers. Stay connected until they are sent."
+    )
+    context.close()
+
+
+# Log when a row holding a Send's nonce is committed, when the Send leaves, and
+# how often persistent storage is asked for.
+WATCH = """
+window.order = [];
+window.asked = 0;
+navigator.storage.persist = () => { window.asked++; return Promise.resolve(false); };
+const put = IDBObjectStore.prototype.put;
+IDBObjectStore.prototype.put = function (value, key) {
+  if (this.name === 'mdqueue' && value.draft.pending.some((p) => p.nonce))
+    this.transaction.addEventListener('complete', () => window.order.push('stored'));
+  return put.call(this, value, key);
+};
+const send = WebSocket.prototype.send;
+WebSocket.prototype.send = function (data) {
+  if (String(data).includes('markdown.send')) window.order.push('sent');
+  return send.call(this, data);
+};
+"""
+
+
+def test_a_send_is_on_the_device_before_it_leaves(server, page):  # noqa: F811
+    page.add_init_script(WATCH)
+    create(page, server, FORM, STYLE, PROGRAM)
+    form(page).fill("4")
+    click(page, "Send to Agent")
+    expect(page.locator(STATUS)).to_contain_text("Accepted")
+    unqueued(page)
+    assert page.evaluate("window.order")[:2] == ["stored", "sent"]
+    assert page.evaluate("window.asked") == 1
+
+
+@pytest.mark.parametrize("locks", [True, False])
+def test_a_second_tab_overwrites_nothing(server, browser, locks):  # noqa: F811
+    # With Web Locks the second tab leaves the first one's row alone. Without
+    # them (plain http) it takes the row under a new name, so the first tab's
+    # next write makes a row of its own.
+    context = browser.new_context()
+    if not locks:
+        context.add_init_script(
+            "Object.defineProperty(navigator, 'locks', { value: undefined });"
+        )
+    first, second = context.new_page(), context.new_page()
+    wire, other = Hold(first), Hold(second)
+    create(first, server, FORM, STYLE, PROGRAM)
+    wire.op = "markdown.state"
+    form(first).fill("4")
+    queued(first, '"qty":4')
+    (mine,) = [r["qid"] for r in rows(first)]
+    other.op = "markdown.state"
+    second.goto(first.url)
+    if locks:
+        expect(form(second)).to_have_value("2")  # the page's own
+        form(second).fill("9")
+        queued(second, '"qty":9')
+        theirs = {r["qid"]: json.dumps(r["draft"]) for r in rows(first)}
+        assert len(theirs) == 2 and '"qty": 4' in theirs[mine]
+    else:
+        expect(form(second)).to_have_value("4")
+        (taken,) = [r["qid"] for r in rows(first)]
+        assert taken != mine
+        form(first).fill("5")
+        queued(first, '"qty":5')
+        got = {r["qid"]: json.dumps(r["draft"]) for r in rows(first)}
+        assert set(got) == {mine, taken} and '"qty": 5' not in got[taken]
+    context.close()
+
+
+def test_use_published_drops_the_queue(server, page):  # noqa: F811
+    wire = Hold(page)
+    aid = create(page, server, FORM, STYLE, PROGRAM)
+    wire.op = "markdown.state"
+    form(page).fill("4")
+    publish(page, server, aid, "css", STYLE + " p{}")
+    wire.resume()
+    expect(page.locator(".markdown-conflict")).to_be_visible()
+    click(page, "Use published")
+    expect(page.locator(STATUS)).to_have_text("Saved r2")
+    expect(page.locator(".markdown-conflict")).to_have_count(0)
+    assert rows(page) == []

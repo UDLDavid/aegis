@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import expect
 from .test_browser import browser, page, server, spawn, turns_done  # noqa: F401
-from .test_artifact_autosave_browser import click, replace, tool, create
+from .test_artifact_autosave_browser import click, create, queued, replace, tool
 from .test_artifact_delivery_browser import Interrupt, read_revision
 
 pytestmark = [pytest.mark.browser, pytest.mark.slow]
@@ -417,9 +417,12 @@ def test_send_during_grid_save(server, page, partial):
     edit(3)
     expect(status).to_have_text("Saving…")
     click(page, "Send to Agent")
-    nonce = page.evaluate("""() => Object.values(sessionStorage)
-        .filter(v => v.includes('"nonce"')).map(v => JSON.parse(v))
-        .find(v => v.pending).pending.find(p => p.nonce).nonce""")
+    queued(page, "nonce")
+    nonce = page.evaluate("""async () => {
+      const s = await import('/static/js/devicestore.js');
+      const pending = (await s.mdQueueAll()).flatMap(r => r.draft.pending);
+      return pending.find(p => p.nonce).nonce;
+    }""")
     edit(5)
     wire.resume()
     revision = 3 if partial else 2

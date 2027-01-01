@@ -2,148 +2,7 @@ import { themeVars } from "./artifacts.js";
 import { artifactEditor } from "./artifact-editor.js";
 import { interactive } from "./artifact-runtime.js";
 import { livePreview } from "./artifact-preview.js";
-
-const sessions = new Map();
-const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-const filesOf = ({md, css, js}) => ({md, css, js});
-
-// One ordered outbox across card, viewer and dock mounts in this tab.
-// Never advance the base of an unacknowledged draft on reload.
-async function open(storage, call) {
-  const remote = await call("markdown.read", {});
-  const local = JSON.parse(sessionStorage.getItem(storage));
-  // Older tabs may have queued a review choice ahead of a real edit.
-  // Never mount the blocked state. Keep actual edits for conflict recovery.
-  if (local?.pending[0]?.decision) local.pending.shift();
-  const draft = local?.pending.length ? local : {
-    version: remote.version, state: remote.state,
-    confirmed: {files:filesOf(remote), state:remote.state},
-    revision: remote.revision, files: filesOf(remote), pending: [],
-  };
-  if (draft.review) {
-    draft.state = null;
-    delete draft.review;
-  }
-  if (local && !draft.pending.length) sessionStorage.removeItem(storage);
-  let busy = false;
-  const model = {draft, status: "", update: () => {}, enqueue, flush, keep, cancel};
-  function persist() {
-    if (draft.pending.length) sessionStorage.setItem(storage, JSON.stringify(draft));
-    else sessionStorage.removeItem(storage);
-  }
-  function status(text) {
-    model.status = text;
-    model.update();
-  }
-  function enqueue(item) {
-    // Replace only unsent drafts of the same kind after the last barrier.
-    const last = draft.pending.at(-1);
-    if (draft.pending.length > 1 &&
-        ((item.files && last.files) || ("value" in item && "value" in last)))
-      draft.pending.pop();
-    draft.pending.push(item);
-    resume();
-  }
-  function resume() {
-    try { persist(); }
-    catch {
-      model.error = new Error("Browser storage full");
-      status("Draft in memory only. Free browser storage before reloading.");
-      return;
-    }
-    flush();
-  }
-  function keep() {
-    if (busy || !model.conflict) return;
-    const remote = model.conflict;
-    // A replay has a different base. Require the exact captured snapshot.
-    for (const item of draft.pending) delete item.reconcile;
-    // Replay the old base, then the original queue. draft.files can already
-    // include edits made *after* a gesture waiting in that queue.
-    const original = draft.confirmed.files;
-    draft.revision = remote.revision;
-    draft.version = remote.version;
-    draft.confirmed = {files:filesOf(remote), state:remote.state};
-    if (!draft.pending[0].files && !same(original, draft.confirmed.files))
-      draft.pending.unshift({files:original});
-    model.conflict = null;
-    resume();
-  }
-  function cancel() {
-    if (busy || !model.invalid) return;
-    draft.pending.shift();
-    model.invalid = false;
-    resume();
-  }
-  async function flush() {
-    if (busy || model.conflict || model.error || model.invalid) return;
-    busy = true;
-    let accepted = false;
-    try {
-      while (draft.pending.length) {
-        const item = draft.pending[0];
-        status(item.nonce ? "Sending…" : "Saving…");
-        const base = {revision:draft.revision, version:draft.version};
-        if (item.nonce) {
-          const reconciled = item.reconcile?.version === base.version &&
-            same(item.snapshot.files, draft.confirmed.files);
-          if (!reconciled && !same(item.snapshot, draft.confirmed)) {
-            model.invalid = true;
-            status("Content changed. Discard this request and send again.");
-            return;
-          }
-          await call("markdown.send", {...base, nonce:item.nonce, attachments:item.attachments});
-          draft.pending.shift();
-          persist();
-          accepted = true;
-          continue;
-        }
-        accepted = false;
-        const saved = item.files
-          ? await call("markdown.save", {...base, ...item.files})
-          : await call("markdown.state", {...base, ...item});
-        if (saved.error === "conflict") {
-          model.conflict = await call("markdown.read", {});
-          status("Conflict");
-          return;
-        }
-        // Only a local grid save can advance a captured answer. Follow
-        // its exact input through consecutive saves, never a later edit.
-        if (item.files && saved.reconciled) {
-          let files = item.files;
-          for (const next of draft.pending) {
-            if ("value" in next) break;
-            if (next.files) files = next.files;
-            if (!next.reconcile || !same(next.snapshot.files, files)) continue;
-            const matches = next.reconcile.version == null
-              ? same(next.snapshot.state, draft.confirmed.state)
-              : next.reconcile.version === base.version;
-            if (matches) next.reconcile.version = saved.version;
-            else delete next.reconcile;
-          }
-        }
-        draft.revision = saved.revision;
-        draft.version = saved.version;
-        draft.confirmed = {files:item.files ?? draft.confirmed.files, state:saved.state};
-        draft.pending.shift();
-        if (!draft.pending.some(x => "value" in x)) draft.state = saved.state;
-        if (!item.files) model.notify?.(saved.state);
-        persist();
-      }
-      status(accepted ? "Accepted" : "Saved r"+draft.revision);
-    } catch (error) {
-      if (draft.pending[0]?.nonce && ["table_policy","bad_params"].includes(error.code)) {
-        model.invalid = true;
-        status(error.message+" Discard this request, correct the data and send again.");
-        return;
-      }
-      model.error = error;
-      status((draft.pending[0]?.nonce ? "Send failed: " : "Save failed: ")+error.message);
-    } finally { busy = false; }
-  }
-  flush();
-  return model;
-}
+import { closeQueue, openQueue } from "./markdown-queue.js";
 
 function button(label, fn) {
   const b = document.createElement("button");
@@ -153,7 +12,7 @@ function button(label, fn) {
   return b;
 }
 
-export async function mountMarkdown(stage, storage, call, upload) {
+export async function mountMarkdown(stage, key, id, upload) {
   stage.classList.add("markdown-stage");
   const controls = document.createElement("div");
   controls.className = "canvas-controls";
@@ -166,8 +25,7 @@ export async function mountMarkdown(stage, storage, call, upload) {
   const run = document.createElement("div");
   run.className = "markdown-run";
   stage.append(controls, tabs, notice, run, edit);
-  if (!sessions.has(storage)) sessions.set(storage, open(storage, call));
-  const model = await sessions.get(storage);
+  const model = await openQueue(key, id);
   const {draft} = model;
   if (!stage.isConnected) return;
   // Move the existing CodeMirror views to retain selection, composition and undo.
@@ -310,9 +168,9 @@ export async function mountMarkdown(stage, storage, call, upload) {
   function refresh() {
     if (draft.pending.length || captures.size || composing || model.uploading || model.attachment) return;
     model.retire();
-    sessions.delete(storage);
+    closeQueue(model);
     stage.replaceChildren();
-    mountMarkdown(stage, storage, call, upload).catch(error => { stage.textContent = error.message; });
+    mountMarkdown(stage, key, id, upload).catch(error => { stage.textContent = error.message; });
   }
   stage.addEventListener("markdown-published", published, {signal});
   model.update = () => {
@@ -320,6 +178,12 @@ export async function mountMarkdown(stage, storage, call, upload) {
     picker.disabled = Boolean(model.uploading || model.attachment);
     status.textContent = model.attachment ? "Attached: "+model.attachmentName : model.status;
     notice.replaceChildren();
+    if (model.memory) {
+      const warning = document.createElement("div");
+      warning.className = "unsynced";
+      warning.textContent = "This device cannot keep your answers. Stay connected until they are sent.";
+      notice.append(warning);
+    }
     const revision = Number(stage.dataset.published);
     if (revision > draft.revision && !model.conflict) {
       status.textContent = "Published r"+revision+" · editing r"+draft.revision;
@@ -339,8 +203,8 @@ export async function mountMarkdown(stage, storage, call, upload) {
     const compare = document.createElement("pre");
     compare.className = "markdown-conflict";
     compare.textContent = JSON.stringify({mine:draft.files, state:draft.state, published:remote}, null, 2);
-    notice.append(compare, button("Keep mine", model.keep), button("Use published", () => {
-      sessionStorage.removeItem(storage);
+    notice.append(compare, button("Keep mine", model.keep), button("Use published", async () => {
+      await model.drop();
       location.reload();
     }));
   };

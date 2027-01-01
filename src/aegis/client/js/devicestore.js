@@ -212,6 +212,22 @@ export const mdQueuePut = (row) =>
     os.put({ ...row, page: pageKey(row.key, row.id), saved_at: Date.now() }, row.qid),
   ).then((done) => done !== null);
 export const mdQueueDrop = (qid) => run("mdqueue", "readwrite", (os) => os.delete(qid));
+// Move a row to the name `to` in one transaction, and answer it; null when it
+// is gone. How a tab takes a row where there are no Web Locks.
+export const mdQueueTake = async (qid, to) => {
+  let taken = null;
+  const done = await run("mdqueue", "readwrite", (os) => {
+    const req = os.get(qid);
+    req.addEventListener("success", () => {
+      if (!req.result) return;
+      taken = { ...req.result, qid: to };
+      os.delete(qid);
+      os.put(taken, to);
+    });
+    return req;
+  });
+  return done && taken;
+};
 const oldestFirst = (rows) => (rows || []).sort((a, b) => a.saved_at - b.saved_at);
 export const mdQueueFor = async (key, id) =>
   oldestFirst(await run("mdqueue", "readonly", (os) => os.index("page").getAll(pageKey(key, id))));

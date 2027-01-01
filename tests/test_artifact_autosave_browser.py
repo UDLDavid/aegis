@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from pathlib import Path
 import pytest
 from playwright.sync_api import expect
@@ -39,6 +40,38 @@ def create(pg, srv, md="# Report", css="", js=""):
         "Saved r1", timeout=6000
     )
     return draft["id"]
+
+
+def until(pg, js, arg=None, timeout=8):
+    """Poll `js` until it answers true. Not wait_for_function: that takes an
+    async predicate's promise for a true value and never waits."""
+    end = time.monotonic() + timeout
+    while not pg.evaluate(js, arg):
+        assert time.monotonic() < end, f"never true: {arg or js}"
+        pg.wait_for_timeout(50)
+
+
+def queued(pg, needle):
+    """Wait until a queue on this device holds `needle` (markdown-queue.js)."""
+    until(
+        pg,
+        """async needle => {
+      const s = await import('/static/js/devicestore.js');
+      return (await s.mdQueueAll()).some(r => JSON.stringify(r.draft).includes(needle));
+    }""",
+        needle,
+    )
+
+
+def unqueued(pg):
+    """Wait until this device owes the server no answer."""
+    until(
+        pg,
+        """async () => {
+      const s = await import('/static/js/devicestore.js');
+      return (await s.mdQueueAll()).length === 0;
+    }""",
+    )
 
 
 def click(pg, label):
@@ -123,9 +156,7 @@ def test_disconnect(server, page):  # noqa: F811
       };
     }""")
     replace(page, "md", "Offline")
-    page.wait_for_function(
-        "() => Object.values(sessionStorage).some(v => v.includes('Offline'))"
-    )
+    queued(page, "Offline")
     page.reload()
     expect(page.locator(".markdown-stage [role=status]")).to_have_text("Saved r2")
     expect(page.frame_locator(".markdown-run iframe").locator("body")).to_contain_text(

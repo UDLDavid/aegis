@@ -159,7 +159,7 @@ Expected: PASS.
 - `mountMarkdown(stage, key, id, call, upload)` replaces the `storage` string parameter.
 - Produces for tests, in `tests/test_artifact_autosave_browser.py`: `queued(pg, needle)`, which waits until a row's `JSON.stringify(row.draft)` holds `needle`, and `unqueued(pg)`, which waits until `mdQueueAll()` is empty.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 def test_a_pending_answer_survives_a_closed_tab(server, browser):
@@ -195,12 +195,12 @@ def test_a_device_that_cannot_store_still_sends(server, browser):
 
 `last_answer(srv, aid)` reads the newest `interactions.value` from `.aegis/state/markdown/*/<aid>.db` and returns its `response`.
 
-- [ ] **Step 2: Run them and see them fail**
+- [x] **Step 2: Run them and see them fail**
 
 Run: `uv run pytest -q tests/test_artifact_offline_open_browser.py -k "closed_tab or reply_lost or older_build or cannot_store"`
 Expected: FAIL.
 
-- [ ] **Step 3: Move `open()` into `markdown-queue.js` and persist to the device**
+- [x] **Step 3: Move `open()` into `markdown-queue.js` and persist to the device**
 
 Keep the flush algorithm as it is, including the grid reconciliation, except for these decisions:
 
@@ -212,16 +212,16 @@ Keep the flush algorithm as it is, including the grid reconciliation, except for
 - **The older queue.** Before the first open, move every `sessionStorage` entry named `aegis.md.<key>.<id>` into a row and remove it once the put answered true. Split at the **last** dot: a linked server's name may hold dots. Keep the handling of `decision` and `review`.
 - "Use published" awaits `model.drop()` before `location.reload()`.
 
-- [ ] **Step 4: Point the five existing `sessionStorage` reads at the device**
+- [x] **Step 4: Point the five existing `sessionStorage` reads at the device**
 
 Use `queued(...)` with the same needles (`Offline`, `"qty":7`, `nonce`, `nonce`). In `test_send_during_grid_save` call `queued(page, "nonce")` first, then read the nonce from `mdQueueAll()`: the write is no longer synchronous with the click.
 
-- [ ] **Step 5: Run the new tests and every Markdown browser test**
+- [x] **Step 5: Run the new tests and every Markdown browser test**
 
 Run: `uv run pytest -q tests/test_artifact_offline_open_browser.py tests/test_artifact_autosave_browser.py tests/test_artifact_bridge_browser.py tests/test_artifact_delivery_browser.py tests/test_artifact_table_browser.py tests/test_markdown_conflicts_browser.py tests/test_markdown_layout_browser.py tests/test_artifact_history_browser.py`
 Expected: PASS. `grep -n sessionStorage src/aegis/client/js/markdown-*.js` finds only the takeover of the older queue.
 
-- [ ] **Step 6: Commit** `feat(artifacts): keep a page's unsent answers on the device, not in the tab (#1312)`
+- [x] **Step 6: Commit** `feat(artifacts): keep a page's unsent answers on the device, not in the tab (#1312)`
 
 ---
 
