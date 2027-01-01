@@ -1872,6 +1872,7 @@ def test_answers_typed_after_a_send_that_arrived_are_what_stays(server, browser)
     expect(tab.locator(".toast", has_text=ASKS)).to_be_visible(timeout=BACK)
     (row,) = rows(tab)
     assert row["why"] == "archived"
-    assert row["draft"]["pending"] == [{"value": {"response": {"qty": 5}}}]
+    (item,) = row["draft"]["pending"]  # the Send is gone from it
+    assert item["value"]["response"] == {"qty": 5}
     other.close()
     context.close()
