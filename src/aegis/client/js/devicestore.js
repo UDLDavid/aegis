@@ -7,7 +7,9 @@
 // KEEP_PAGES opened last and the queue of answers and Sends the server has
 // not taken (markdown-queue.js), and the clips those pages play
 // (markdown-media.js). Copies, clips and queues are separate stores, so
-// dropping a copy or a clip can never touch an answer. One IndexedDB database
+// dropping a copy or a clip can never touch an answer. Answers come before
+// clips: a clip is not stored into the last RESERVE bytes, and an answer that
+// does not fit takes clips away until it does. One IndexedDB database
 // per origin. Every call resolves, never rejects: a browser without IndexedDB,
 // or with storage blocked, keeps nothing and aegis works online as before.
 
@@ -15,6 +17,7 @@ const DB = "aegis";
 const VERSION = 4;
 const KEEP = 20;
 const KEEP_PAGES = 50;
+const RESERVE = 16 * 1024 * 1024;
 const STORES = ["fleet", "transcripts", "outbox", "pages", "mdpages", "mdqueue", "mdclips", "mdmedia"];
 const INDEXES = [
   ["transcripts", "seq"], ["mdpages", "opened_at"], ["mdqueue", "page"], ["mdclips", "page"],
@@ -182,8 +185,8 @@ export async function outboxAll() {
 // answers, so a connection that dies mid-save, or a tab closed offline, loses
 // nothing the person did in the page.
 export const pageStatePut = (key, id, state) =>
-  run("pages", "readwrite", (os) => os.put({ key, id, state, saved_at: Date.now() }, pageKey(key, id)));
-export const pageStateDrop = (key, id) => run("pages", "readwrite", (os) => os.delete(pageKey(key, id)));
+  keepAnswer("pages", pageKey(key, id), { key, id, state, saved_at: Date.now() });
+export const pageStateDrop = (key, id) => dropAnswer("pages", pageKey(key, id));
 export const pageStateAll = async () => (await run("pages", "readonly", (os) => os.getAll())) || [];
 
 // A Markdown page as it was last read from the server, {title, revision,
@@ -209,14 +212,50 @@ export const mdPagePut = (key, id, page) =>
   }).then((done) => done !== null);
 export const mdPageGet = (key, id) => run("mdpages", "readonly", (os) => os.get(pageKey(key, id)));
 
+// The newest write asked for of each answer: one that had to make room first
+// gives way to it, so it cannot undo it or bring back what was dropped since.
+const written = new Map(); // store and key -> the promise of that write
+
+// Store an answer, true once it is committed. When the device will not take it,
+// clips go, one page at a time, the longest unused first: never anything else.
+function keepAnswer(store, k, record) {
+  const at = `${store}\n${k}`;
+  const put = async () => (await run(store, "readwrite", (os) => os.put(record, k))) !== null;
+  const mine = (async () => {
+    if (await put()) return true;
+    for (const { key, id, page, bytes } of await mdMediaAll()) {
+      if (!bytes) continue;
+      await mdMediaDrop(key, id, "space");
+      tellDropped(page);
+      if (written.get(at) !== mine) return written.get(at);
+      if (await put()) return true;
+    }
+    return false;
+  })();
+  written.set(at, mine);
+  return mine;
+}
+
+function dropAnswer(store, k) {
+  const done = run(store, "readwrite", (os) => os.delete(k));
+  written.set(`${store}\n${k}`, done.then(() => true));
+  return done;
+}
+
+// The tabs showing `page`, this one too, read its row again (markdown-media.js).
+function tellDropped(page) {
+  if (!globalThis.BroadcastChannel) return;
+  const tabs = new BroadcastChannel("aegis.media");
+  tabs.postMessage({ page, dropped: true });
+  tabs.close();
+}
+
 // The queues, for markdown-queue.js: one row per queue, {qid, key, id, title,
 // draft, why, message_nonce?}. A page can have several, one per tab that wrote
 // with no connection. mdQueuePut answers true only once the row is committed.
 export const mdQueuePut = (row) =>
-  run("mdqueue", "readwrite", (os) =>
-    os.put({ ...row, page: pageKey(row.key, row.id), saved_at: Date.now() }, row.qid),
-  ).then((done) => done !== null);
-export const mdQueueDrop = (qid) => run("mdqueue", "readwrite", (os) => os.delete(qid));
+  keepAnswer("mdqueue", row.qid, { ...row, page: pageKey(row.key, row.id), saved_at: Date.now() });
+export const mdQueueDrop = (qid) => dropAnswer("mdqueue", qid);
 // Move a row to the name `to` in one transaction, and answer it; null when it
 // is gone. How a tab takes a row where there are no Web Locks.
 export const mdQueueTake = async (qid, to) => {
@@ -288,9 +327,16 @@ export async function mdMediaOpen(key, id, { title, want }) {
   return done ? row : null;
 }
 
+// Whether `size` more bytes leave RESERVE free, as far as the browser says.
+async function roomFor(size) {
+  const { quota, usage } = (await navigator.storage?.estimate?.().catch(() => null)) ?? {};
+  return !(quota - usage < size + RESERVE);
+}
+
 // "kept"; "unwanted" when the page no longer asks for it; "refused" when the
 // device will not store it.
 export async function mdClipPut(key, id, { sha256, name, size, blob }) {
+  if (!(await roomFor(size))) return "refused";
   const page = pageKey(key, id);
   let answer = "unwanted";
   const done = await committed((media, clips) =>
@@ -323,8 +369,11 @@ export async function mdMediaAll() {
 
 // Delete the page's clips and remember why, so they are not downloaded again by
 // themselves; `why` null forgets the page altogether.
-export function mdMediaDrop(key, id, why) {
+export async function mdMediaDrop(key, id, why) {
   const page = pageKey(key, id);
+  // Deletions alone first: a device over its quota aborts any transaction that
+  // also writes, its deletions with it.
+  await committed((_, clips) => dropClips(clips, page));
   return committed((media, clips) => {
     dropClips(clips, page);
     if (why === null) media.delete(page);

@@ -924,3 +924,152 @@ def test_a_clip_whose_page_was_forgotten_is_fetched_once(server, browser):  # no
     assert gate.names == ["a.mp4"]
     assert stored(pg) == []
     context.close()
+
+
+def quota(pg, srv, size: int) -> None:
+    """Give the server's origin `size` bytes. Chromium reads it only if it is
+    set before the origin first uses its storage."""
+    origin = srv.url.split("?")[0].split("#")[0].rstrip("/")
+    pg.context.new_cdp_session(pg).send(
+        "Storage.overrideQuotaForOrigin", {"origin": origin, "quotaSize": size}
+    )
+
+
+# Bytes the store cannot compress.
+NOISE = """
+  const noise = (size) => {
+    const out = new Uint8Array(size);
+    for (let i = 0; i < size; i += 65536) crypto.getRandomValues(out.subarray(i, i + 65536));
+    return out;
+  };
+"""
+
+# Two pages with 20 MB of clips each, the page `old` used longest ago, and a
+# queued answer of a third page. The clips are a megabyte each: Chromium counts
+# a larger blob against the quota late.
+FILLED = """
+  const shas = [...Array(20).keys()].map((n) => 'x' + n);
+  for (const id of ['old', 'new']) {
+    await s.mdMediaOpen('k', id, { title: id, want: shas });
+    for (const sha256 of shas) await put(sha256, 1048576, id);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await s.mdPagePut('k', 'old', { md: 'x' });
+  await s.mdQueuePut({ qid: 'q0', key: 'k', id: 'z', title: 'T', draft: { pending: [1] }, why: '' });
+  const answers = noise(30 * 1048576);
+  const left = async () => ({
+    old: (await clips('old')).length, new: (await clips('new')).length,
+    why: Object.fromEntries((await s.mdMediaAll()).map((r) => [r.id, r.why])),
+    page: !!(await s.mdPageGet('k', 'old')),
+    queue: (await s.mdQueueAll()).map((r) => r.qid),
+  });
+"""
+
+
+@pytest.mark.parametrize("kind", ["queue", "state"])
+def test_clips_give_way_to_an_answer(server, page, kind):  # noqa: F811
+    quota(page, server, 64 * MB)
+    home(page, server)
+    write = {
+        "queue": "s.mdQueuePut({ qid: 'q1', key: 'k', id: 'z', draft: { pending: [answers] }, why: '' })",
+        "state": "s.pageStatePut('k', 'z', { answers })",
+    }[kind]
+    got = store(
+        page,
+        NOISE + FILLED
+        + """
+      await %s;
+      const out = await left();
+      out.states = (await s.pageStateAll()).length;
+      return out;
+    """
+        % write,
+    )
+    # Only as many clips as it took, of the page used longest ago first.
+    assert got == {
+        "old": 0,
+        "new": 20,
+        "why": {"old": "space", "new": ""},
+        "page": True,
+        "queue": ["q0", "q1"] if kind == "queue" else ["q0"],
+        "states": 0 if kind == "queue" else 1,
+    }
+
+
+def test_a_write_that_had_to_wait_does_not_undo_a_later_one(server, page):  # noqa: F811
+    quota(page, server, 64 * MB)
+    home(page, server)
+    got = store(
+        page,
+        NOISE + FILLED
+        + """
+      const first = s.mdQueuePut({ qid: 'q1', key: 'k', id: 'z', draft: { pending: [answers] }, why: '' });
+      const dropped = s.mdQueueDrop('q1');
+      return { first: await first, dropped: (await dropped, true), queue: (await left()).queue };
+    """,
+    )
+    assert got == {"first": True, "dropped": True, "queue": ["q0"]}
+
+
+def test_a_clip_leaves_room_free_for_answers(server, page):  # noqa: F811
+    home(page, server)
+    got = store(
+        page,
+        """
+      await s.mdMediaOpen('k', 'a', { title: 'T', want: ['x', 'y'] });
+      const free = (bytes) => (navigator.storage.estimate =
+        async () => ({ quota: 100 * 1048576, usage: 100 * 1048576 - bytes }));
+      free(10 * 1048576);
+      const out = { low: await put('x', 1048576) };
+      free(50 * 1048576);
+      out.high = await put('y', 1048576);
+      navigator.storage.estimate = () => Promise.reject(new Error('no estimate'));
+      out.unknown = await put('x', 1048576);
+      return out;
+    """,
+    )
+    assert got == {"low": "refused", "high": "kept", "unknown": "kept"}
+
+
+# What Chromium does on a device over its quota: a transaction that writes
+# anything is aborted, its deletions with it, until one that only deletes clips
+# has committed.
+FULL_DEVICE = """
+  const { put: write, delete: drop } = IDBObjectStore.prototype;
+  let full = true;
+  IDBObjectStore.prototype.delete = function (k) {
+    if (this.name === 'mdclips')
+      this.transaction.addEventListener('complete', () => (full = false));
+    return drop.call(this, k);
+  };
+  IDBObjectStore.prototype.put = function (...args) {
+    const req = write.apply(this, args);
+    if (full) this.transaction.abort();
+    return req;
+  };
+"""
+
+
+def test_a_full_device_still_lets_clips_go(server, page):  # noqa: F811
+    home(page, server)
+    got = store(
+        page,
+        """
+      await s.mdMediaOpen('k', 'a', { title: 'T', want: ['x'] });
+      await put('x');
+      %s
+      const out = { stored: await s.mdQueuePut(%s), clips: await clips() };
+      out.why = (await s.mdMediaAll())[0].why;
+      return out;
+    """
+        % (FULL_DEVICE, ROW),
+    )
+    assert got == {"stored": True, "clips": [], "why": "space"}
+
+
+def test_a_page_says_its_clips_made_room(server, page):  # noqa: F811
+    media(page, server, {"a.mp4": clip(1)}, css=CLIP_CSS)
+    line = page.locator(LINE)
+    expect(line).to_contain_text(ON_DEVICE, timeout=10_000)
+    assert store(page, FULL_DEVICE + "return s.mdQueuePut(%s);" % ROW)
+    expect(line).to_contain_text("Media deleted from this device to make room")
