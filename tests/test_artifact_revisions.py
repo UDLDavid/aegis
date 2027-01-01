@@ -53,6 +53,29 @@ async def test_two_writers_and_history(world):  # noqa: F811
     assert "not_live" in await turn(a, mcp("artifact_update", id=aid, revision=3))
 
 
+async def test_a_save_sent_again_gets_the_same_answer(world):  # noqa: F811
+    # The reply was lost: the browser asks again on the same base. Only while
+    # that save is still the last thing to have happened.
+    a = await world.spawn()
+    draft = ok(await turn(a, mcp("artifact_create", title="Test", format="markdown")))
+    aid = draft["id"]
+    ok(await turn(a, mcp("artifact_send", id=aid, revision=0)))
+    ref = dict(log_id=a.log_id, artifact_id=aid)
+
+    def call(op, **params):
+        return world.app.registry.call(op, dict(**ref, **params), Caller("user"))
+
+    await call("markdown.state", revision=1, version=0, value=dict(n=1))
+    save = dict(revision=1, version=1, md="# Results", css="", js="")
+    first = await call("markdown.save", **save)
+    assert (first["revision"], first["version"]) == (2, 2)
+    assert await call("markdown.save", **save) == first
+    other = await call("markdown.save", **save | dict(md="# Other"))
+    assert other["error"] == "conflict"
+    await call("markdown.state", revision=2, version=2, value=dict(n=2))
+    assert (await call("markdown.save", **save))["error"] == "conflict"
+
+
 def test_unpublished_write_is_invisible(tmp_path):
     from aegis.markdown_artifacts import database
 

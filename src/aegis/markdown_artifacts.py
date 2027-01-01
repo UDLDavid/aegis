@@ -198,6 +198,30 @@ def record(db, revision, value):
     return interaction(db)
 
 
+def authorizes(db, binding, value):
+    """A queued Send can follow a person's save of a table, including a partial
+    step on the way to a repair. Never authorize a state reset."""
+    return binding and (
+        value is not None or db.execute("SELECT 1 FROM table_repair").fetchone()
+    )
+
+
+def replayed(db, base, files, version, prior):
+    """The answer the person's save of `files` on (base, version) already got,
+    while that save is still the last thing to have happened: its reply was lost
+    and the browser sent it again. None once anything has followed it."""
+    latest = db.execute(
+        "SELECT revision,md,css,js,author FROM sources ORDER BY revision DESC LIMIT 1"
+    ).fetchone()
+    if latest != (base + 1, *[files[k] for k in FILES], "person"):
+        return None
+    if prior["version"] != (version + 1 if version else 0):
+        return None
+    if prior["version"] and authorizes(db, binding_for(db), prior["state"]):
+        return prior | dict(reconciled=True)
+    return prior
+
+
 def publish(session, a, base, files=None, version=None, *, table=None):
     if base is None:
         raise OpError("bad_revision", "Specify the Markdown base revision")
@@ -223,7 +247,14 @@ def publish(session, a, base, files=None, version=None, *, table=None):
         ).fetchone()[0]
         prior = current_interaction(db, a)
         if current != base or (version is not None and prior["version"] != version):
-            return dict(error="conflict", base=base, current=current)
+            again = (
+                replayed(db, base, files, version, prior)
+                if author == "person"
+                else None
+            )
+            if again is None:
+                return dict(error="conflict", base=base, current=current)
+            return dict(id=a.id, revision=base + 1, **again)
         if table is not None:
             db.execute("CREATE TABLE table_policy (binding TEXT)")
             db.execute(
@@ -235,11 +266,7 @@ def publish(session, a, base, files=None, version=None, *, table=None):
             old = snapshot(db, a)
             value = reconcile(db, binding, old, files, prior["state"])
             prior = record(db, base + 1, value)
-            # A queued Send can follow this local save, including a partial
-            # step on the way to a repair. Never authorize a state reset.
-            if binding and (
-                value is not None or db.execute("SELECT 1 FROM table_repair").fetchone()
-            ):
+            if authorizes(db, binding, value):
                 prior["reconciled"] = True
         elif not base and a.state is not None:
             prior = record(db, 1, a.state)

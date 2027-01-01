@@ -103,8 +103,16 @@ async function takeOver() {
 // Never advance the base of an unacknowledged draft on reload.
 async function open(key, id) {
   await (moved ??= takeOver());
-  const remote = await call(key, "markdown.read", { artifact_id: id });
+  // Own the row before reading the page: its last owner may still be sending
+  // from it, and a draft built on an older read would conflict with that.
   const { qid, row, release } = await claim(key, id);
+  let remote;
+  try {
+    remote = await call(key, "markdown.read", { artifact_id: id });
+  } catch (error) {
+    release();
+    throw error;
+  }
   // A queue the device refused to take over is still in the tab.
   let tabCopy = row ? null : PREFIX + key + "." + id;
   const local = row ? row.draft : JSON.parse(sessionStorage.getItem(tabCopy));
@@ -246,9 +254,13 @@ async function open(key, id) {
         if (saved.error === "conflict") {
           const remote = await ask("markdown.read", {});
           // A save whose reply was lost conflicts with itself: the page
-          // already holds what this item would have written.
+          // already holds what this item would have written. Sources count
+          // only as exactly our own publish, one revision on with the version
+          // it leaves; anything later is someone else's, and asks.
           const landed = item.files
-            ? same(item.files, filesOf(remote))
+            ? remote.revision === base.revision + 1 &&
+              remote.version === (base.version ? base.version + 1 : 0) &&
+              same(item.files, filesOf(remote))
             : remote.revision === base.revision && same(item.value, remote.state);
           if (!landed) {
             model.conflict = remote;

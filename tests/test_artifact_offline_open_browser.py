@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 from playwright.sync_api import expect
@@ -16,6 +17,7 @@ from .test_artifact_autosave_browser import (
     until,
 )
 from .test_artifact_bridge_browser import FORM, PROGRAM, STYLE, form
+from .test_artifact_table_browser import table, verify_grid_delivery
 from .test_browser import browser, page, server  # noqa: F401
 from .test_markdown_conflicts_browser import Hold, publish
 
@@ -200,22 +202,33 @@ def rows(pg):
 
 
 class LostReply:
-    """Forward one call, swallow its reply and drop the socket: the server has
-    saved, and the page does not know."""
+    """Forward one `op`, swallow its reply and drop the socket: the server has
+    saved, and the page does not know. With `hold`, that call of `op` or any
+    other waits for resume(). With `refuse`, the next call of that op is answered
+    with a conflict, as a server older than the replayable save answers it."""
 
     def __init__(self, pg):
         self.op = None
+        self.hold = None
+        self.release = None
+        self.refuse = None
+        self.refused = 0
         pg.route_web_socket("**/ws", self.route)
 
     def route(self, ws):
         upstream = ws.connect_to_server()
-        lost = None
+        lost = refusing = None
 
         def request(raw):
-            nonlocal lost
+            nonlocal lost, refusing
             m = json.loads(raw)
+            if self.refuse and m.get("op") == self.refuse:
+                refusing, self.refuse = m["id"], None
             if self.op and m.get("op") == self.op:
                 lost, self.op = m["id"], None
+            if self.hold and m.get("op") == self.hold:
+                self.release, self.hold = lambda: upstream.send(raw), None
+                return
             upstream.send(raw)
 
         def reply(raw):
@@ -223,10 +236,18 @@ class LostReply:
             if m.get("t") == "reply" and m.get("id") == lost:
                 ws.close()
                 return
+            if m.get("t") == "reply" and m.get("id") == refusing:
+                self.refused += 1
+                raw = json.dumps(m | {"result": {"error": "conflict"}})
             ws.send(raw)
 
         ws.on_message(request)
         upstream.on_message(reply)
+
+    def resume(self):
+        assert self.release
+        self.release()
+        self.release = None
 
 
 def test_a_pending_answer_survives_a_closed_tab(server, browser):  # noqa: F811
@@ -267,6 +288,76 @@ def test_a_reply_lost_after_the_save_is_not_a_conflict(server, page):  # noqa: F
     expect(page.locator(STATUS)).to_have_text("Saved r2")
     expect(page.locator(".markdown-conflict")).to_have_count(0)
     unqueued(page)
+
+
+def test_an_answer_from_another_device_is_not_overwritten(server, browser):  # noqa: F811
+    # Keep mine queues [sources, answer]. The sources are saved, the reply is
+    # lost, and another device answers before this one hears of it.
+    context = browser.new_context()
+    pg = context.new_page()
+    wire = LostReply(pg)
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    wire.hold = "markdown.state"
+    form(pg).fill("4")
+    queued(pg, '"qty":4')
+    publish(pg, server, aid, "css", STYLE + " p{}")
+    wire.resume()
+    expect(pg.locator(".markdown-conflict")).to_be_visible()
+    wire.op = "markdown.save"
+    click(pg, "Keep mine")
+    expect(pg.locator(STATUS)).to_contain_text("Save failed")
+    other = browser.new_page(storage_state=context.storage_state())
+    other.goto(pg.url)
+    expect(other.locator(STATUS)).to_have_text("Saved r3")
+    form(other).fill("9")
+    until(other, "async () => (await %s).mdQueueAll().then((r) => !r.length)" % STORE)
+    expect(other.locator(STATUS)).to_have_text("Saved r3")
+    assert last_answer(server, aid) == {"qty": 9}
+    pg.reload()
+    expect(pg.locator(".markdown-conflict")).to_contain_text('"qty": 9')
+    assert last_answer(server, aid) == {"qty": 9}
+    other.close()
+    context.close()
+
+
+def test_an_older_server_s_conflict_with_our_own_save_is_not_asked(server, page):  # noqa: F811
+    # A linked server on an older build answers a replayed save with a conflict.
+    lost = LostReply(page)
+    create(page, server, FORM, STYLE, PROGRAM)
+    click(page, "Source")
+    lost.op = "markdown.save"
+    replace(page, "md", FORM.replace("Cafe", "Later"))
+    expect(page.locator(STATUS)).to_contain_text("Save failed")
+    lost.refuse = "markdown.save"
+    page.reload()
+    expect(page.locator(STATUS)).to_have_text("Saved r2")
+    expect(page.locator(".markdown-conflict")).to_have_count(0)
+    unqueued(page)
+    assert lost.refused == 1
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_a_send_behind_a_grid_save_whose_reply_was_lost(server, page, partial):  # noqa: F811
+    # The server saved a table's sources and reconciled its answers; the retry
+    # must hear that again, or the queued Send calls its own save a change.
+    wire = LostReply(page)
+    source = Path(table(page, server)["paths"]["md"]).read_text()
+    frame = page.frame_locator(".markdown-run iframe")
+    frame.get_by_label("Quantity, row 2").fill("9")
+    click(page, "Source")
+    status = page.locator(STATUS)
+    expect(status).to_have_text("Saved r1")
+    wire.op = wire.hold = "markdown.save"
+    if partial:
+        replace(page, "md", source.replace("<td>2</td>", "<td>-</td>"))
+    replace(page, "md", source.replace("<td>2</td>", "<td>3</td>"))
+    click(page, "Send to Agent")
+    queued(page, "nonce")
+    wire.resume()
+    expect(status).to_contain_text("Save failed")
+    page.reload()
+    expect(status).to_have_text("Accepted")
+    verify_grid_delivery(page, server, "3", "Quantity", "9")
 
 
 @pytest.mark.parametrize("stores", [True, False])
@@ -326,13 +417,14 @@ def test_a_queue_that_would_not_open_is_tried_again(server, page):  # noqa: F811
       const first = q.openQueue('none', 'art-0');
       const shared = q.openQueue('none', 'art-0') === first;
       await first.catch(() => {});
+      const held = (await navigator.locks.query()).held.filter((l) => l.name.startsWith('aegis.md.'));
       const second = q.openQueue('none', 'art-0');
       second.catch(() => {});
-      return { shared, again: second !== first };
+      return { shared, again: second !== first, held: held.length };
     }"""
         % QUEUE
     )
-    assert got == {"shared": True, "again": True}
+    assert got == {"shared": True, "again": True, "held": 0}
 
 
 def test_a_device_that_cannot_store_still_sends(server, browser):  # noqa: F811
@@ -413,6 +505,40 @@ def test_a_second_tab_overwrites_nothing(server, browser, locks):  # noqa: F811
         queued(first, '"qty":5')
         got = {r["qid"]: json.dumps(r["draft"]) for r in rows(first)}
         assert set(got) == {mine, taken} and '"qty": 5' not in got[taken]
+    context.close()
+
+
+# Wait for a queue's owner as long as it takes, so the test decides when the
+# owner lets go and no timer races it.
+PATIENT = """
+const request = LockManager.prototype.request;
+LockManager.prototype.request = function (name, { signal, ...options }, run) {
+  return request.call(this, name, options, run);
+};
+"""
+
+
+def test_the_draft_is_read_once_the_other_tab_lets_go(server, browser):  # noqa: F811
+    context = browser.new_context()
+    first = context.new_page()
+    wire = LostReply(first)
+    create(first, server, FORM, STYLE, PROGRAM)
+    wire.hold = "markdown.state"
+    form(first).fill("4")
+    queued(first, '"qty":4')
+    second = context.new_page()
+    second.add_init_script(PATIENT)
+    second.goto(first.url)
+    until(second, "async () => (await navigator.locks.query()).pending.length > 0")
+    wire.resume()
+    unqueued(first)
+    first.close()
+    # The answer the first tab saved while this one waited for its lock.
+    expect(form(second)).to_have_value("4")
+    form(second).fill("9")
+    expect(second.locator(STATUS)).to_have_text("Saved r1")
+    unqueued(second)
+    expect(second.locator(".markdown-conflict")).to_have_count(0)
     context.close()
 
 
