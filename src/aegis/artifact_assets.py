@@ -186,7 +186,7 @@ def _gone(js: str, present: list[str], last: list[str]) -> list[str]:
     longer has: a reopened page has no folder, and publishing without them would
     make every device delete them."""
     # A new name may contain an old one ("new-a.mp4"), so those go first.
-    for name in sorted(present, key=len, reverse=True):
+    for name in sorted(present, key=lambda n: -len(n)):
         js = js.replace(name, "\n")
     return [name for name in last if name not in present and name in js]
 
