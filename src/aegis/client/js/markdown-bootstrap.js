@@ -27,14 +27,16 @@ export function bootstrap(initial) {
   publish("ready");
   // Clips: each video, audio or img with data-asset asks the host for its file
   // when it comes near the screen, and gets a Blob. data-asset-state says how
-  // it stands: waiting, ready or missing. The style goes before the page's own.
+  // it stands: waiting, ready or missing. A script that gives an element another
+  // name empties it until that file comes, and one that comes late for the old
+  // name passes it by. The style goes before the page's own.
   const placeholder = document.createElement("style");
   placeholder.textContent = "[data-asset-state=waiting],[data-asset-state=missing]{outline:1px dashed;min-height:48px}";
   document.head.append(placeholder);
   const media = "video[data-asset],audio[data-asset],img[data-asset]";
   const addresses = new Map(); // name -> blob: address
   const asking = new Map(); // name -> elements waiting for it
-  const seen = new WeakSet();
+  const seen = new WeakMap(); // element -> the name it asked for
   const show = (element, address) => {
     element.src = address;
     element.setAttribute("data-asset-state", "ready");
@@ -54,8 +56,14 @@ export function bootstrap(initial) {
   // The root is named: with the implicit one a sandboxed frame gets no margin.
   }, {root:document, rootMargin:"200% 0px"});
   const watch = element => {
-    if (seen.has(element)) return;
-    seen.add(element);
+    const name = element.getAttribute("data-asset");
+    if (seen.get(element) === name) return;
+    if (seen.has(element)) {
+      element.removeAttribute("src");
+      element.load?.(); // a video goes on playing without this
+      near.unobserve(element); // observed again, it says whether it is near
+    }
+    seen.set(element, name);
     element.setAttribute("data-asset-state", "waiting");
     near.observe(element);
   };
@@ -79,7 +87,7 @@ export function bootstrap(initial) {
   window.addEventListener("message", event => {
     if (event.source !== parent || event.data?.action !== "asset") return;
     const {name, blob} = event.data;
-    const waiting = asking.get(name) ?? [];
+    const waiting = (asking.get(name) ?? []).filter(element => element.getAttribute("data-asset") === name);
     if (!blob) {
       for (const element of waiting) element.setAttribute("data-asset-state", "missing");
       return;

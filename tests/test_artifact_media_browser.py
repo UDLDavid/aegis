@@ -1073,3 +1073,64 @@ def test_a_page_says_its_clips_made_room(server, page):  # noqa: F811
     expect(line).to_contain_text(ON_DEVICE, timeout=10_000)
     assert store(page, FULL_DEVICE + "return s.mdQueuePut(%s);" % ROW)
     expect(line).to_contain_text("Media deleted from this device to make room")
+
+
+def switch(*names: str) -> str:
+    """A script whose button moves the first video to the next of `names`."""
+    return """const names = %s;
+    document.querySelector("button").onclick = () => {
+      document.querySelector("video").dataset.asset = names.shift();
+    };""" % json.dumps(names)
+
+
+def first_video(pg):
+    return frame(pg).locator("video").first
+
+
+def test_a_script_moving_an_element_to_another_file_gets_it(server, page):  # noqa: F811
+    held = []
+    page.route(re.compile(r".*/files/.*/c\.mp4"), lambda route: held.append(route))
+    md = "<button>Next</button>\n\n" + videos("a.mp4") + VIDEO.format("b.mp4")
+    clips = {f"{c}.mp4": clip(n) for n, c in enumerate("abc", 1)}
+    js = switch("b.mp4", "a.mp4", "c.mp4")
+    media(page, server, clips, md=md, js=js, css=CLIP_CSS)
+    element = first_video(page)
+    press = frame(page).get_by_role("button", name="Next").click
+    expect(element).to_have_attribute("data-asset-state", "ready", timeout=10_000)
+    first = element.get_attribute("src")
+    plays(page, "b.mp4")  # the second element, which shows b's address
+    second = video(page, "b.mp4").get_attribute("src")
+    press()
+    expect(element).to_have_attribute("src", second)
+    expect(element).to_have_attribute("data-asset-state", "ready")
+    press()
+    expect(element).to_have_attribute("src", first)
+    # Nothing of the old file is left while the new one is on its way.
+    press()
+    expect(element).to_have_attribute("data-asset-state", "waiting")
+    expect(element).not_to_have_attribute("src", re.compile("."))
+    assert element.evaluate("v => v.readyState") == 0
+    waits(page, lambda: len(held) == 1)
+    held[0].continue_()
+    plays(page, "c.mp4")
+    assert element.get_attribute("src") not in (first, second)
+
+
+def test_a_file_that_arrives_for_an_old_name_is_ignored(server, page):  # noqa: F811
+    held = []
+    page.route(re.compile(r".*/files/.*/a\.mp4"), lambda route: held.append(route))
+    md = "<button>Next</button>\n\n" + videos("a.mp4")
+    clips = {"a.mp4": clip(1), "b.mp4": clip(2)}
+    # b is on the page only once the button names it.
+    media(page, server, clips, md=md, js=switch("b.mp4"), css=CLIP_CSS)
+    element = first_video(page)
+    expect(element).to_have_attribute("data-asset-state", "waiting")
+    waits(page, lambda: len(held) == 1)
+    frame(page).get_by_role("button", name="Next").click()
+    expect(element).to_have_attribute("data-asset-state", "ready", timeout=10_000)
+    src = element.get_attribute("src")
+    held[0].continue_()
+    expect(page.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    page.wait_for_timeout(500)
+    assert element.get_attribute("src") == src
+    expect(element).to_have_attribute("data-asset", "b.mp4")
