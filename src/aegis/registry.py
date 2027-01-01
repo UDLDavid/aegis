@@ -1286,8 +1286,6 @@ class Registry(Host):
             self._group_changed(s.spec.group)
         s.archived = True
         s.artifacts.flush_all()  # a page's last coalesced write, before the store shuts
-        # Known only to this process: read before anything else can run.
-        unsent = tuple(a.id for a in s.artifacts.items.values() if a.status == "draft")
         root, drafts = s.state_root, s.drafts
         s.store.close()
         meta = s.meta()
@@ -1302,9 +1300,7 @@ class Registry(Host):
             self.workflows.changed()
         # The pages' media ends with the session (a handoff archives here too).
         try:
-            await asyncio.to_thread(
-                artifact_assets.drop_session, root, drafts, log_id, unsent
-            )
+            await asyncio.to_thread(artifact_assets.drop_session, root, drafts, log_id)
         except Exception:
             log.exception("aegis: %s's artifact files were not deleted", log_id)
 

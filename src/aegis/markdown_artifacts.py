@@ -47,6 +47,10 @@ def draft(session, a):
         path = directory / f"artifact.{key}"
         path.touch()
         paths[key] = str(path)
+    # The database exists from now on: it is how the end of the session finds the
+    # folder of a draft that a restart made the board forget.
+    with database(path_for(session, a)):
+        pass
     return dict(id=a.id, title=a.title, revision=0, paths=paths)
 
 

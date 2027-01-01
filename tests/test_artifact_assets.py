@@ -369,6 +369,17 @@ async def test_archiving_deletes_them_and_reopening_says_so(world):  # noqa: F81
     assert (await get(world, url)).content == clip(1)
 
 
+async def test_a_draft_from_before_a_restart_goes_with_its_session(world):  # noqa: F811
+    a, made = await new_page(world)
+    write(made, page("a.mp4"), a=clip(1))
+
+    await world.restart()  # the board forgets drafts
+    await end(world, "session.close", a.log_id)
+
+    assert not Path(made["assets"]).exists()
+    assert Path(made["paths"]["md"]).exists()
+
+
 async def test_a_failed_delete_does_not_stop_an_archive(
     world,  # noqa: F811
     monkeypatch,

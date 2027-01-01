@@ -282,16 +282,13 @@ def drop(state_root: Path, drafts: Path, log_id: str, artifact_id: str) -> None:
     shutil.rmtree(artifacts.draft_dir(drafts, artifact_id) / "assets", True)
 
 
-def drop_session(
-    state_root: Path, drafts: Path, log_id: str, unpublished: tuple[str, ...] = ()
-) -> None:
-    """``drop`` every page of a session. ``unpublished`` names the drafts never
-    published, which have no database to be found by."""
+def drop_session(state_root: Path, drafts: Path, log_id: str) -> None:
+    """``drop`` every page of a session, drafts included: each has its database
+    from the moment it is created."""
     from .markdown_artifacts import pages
 
-    published = {p.stem for p in pages(state_root, log_id).glob("art-*.db")}
-    for artifact_id in published.union(unpublished):
-        drop(state_root, drafts, log_id, artifact_id)
+    for database in pages(state_root, log_id).glob("art-*.db"):
+        drop(state_root, drafts, log_id, database.stem)
 
 
 def record(db: sqlite3.Connection, revision: int, rows: list[dict]) -> None:
