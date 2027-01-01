@@ -16,6 +16,8 @@
 // Another tab can hold a newer list of the page, or have forgotten the page: a
 // clip that arrives and is no longer asked for is left out until the row is
 // read again, and the round ends, which frees the lock for the tab that knows.
+// While this tab shows another revision than its list's (answers still unsent,
+// say), it also serves the names the row kept from before (devicestore.js).
 //
 // A download with no byte for 30 s is given up. A clip that did not arrive
 // waits for the next round: at once when the server is heard again
@@ -64,22 +66,22 @@ const pageOf = (key, id) => `${key}\n${id}`;
 // The download ended and is not the clip the page lists.
 class Damaged extends Error {}
 
-// `assets` is the page's list as markdown.read gave it: empty when the page has
-// no files, and absent when this device does not know, which removes nothing.
-// `after` is awaited before anything is stored.
-export function openMedia(key, id, title, assets, after) {
+// `assets` is the page's list as markdown.read gave it for `revision`: empty
+// when the page has no files, and absent when this device does not know, which
+// removes nothing. `held` says the page on screen is another revision. `after`
+// is awaited before anything is stored.
+export function openMedia(key, id, title, assets, after, { revision, held = false } = {}) {
   const page = pageOf(key, id);
   let media = medias.get(page);
-  if (!assets?.length) {
-    if (assets) {
-      media?.stop();
-      medias.delete(page);
-      mdMediaDrop(key, id, null);
-    }
+  if (!assets) return null;
+  if (!assets.length && !held) {
+    media?.stop();
+    medias.delete(page);
+    mdMediaOpen(key, id, { title, revision }); // another tab's answers may keep some
     return null;
   }
   if (!media) medias.set(page, (media = new Media(key, id)));
-  media.open(title, assets, after);
+  media.open(title, assets, after, revision, held);
   return media;
 }
 
@@ -93,6 +95,9 @@ class Media {
   why = ""; // why the clips in `gone` were deleted
   #files = []; // one per fingerprint, in the page's order
   #names = new Map(); // name -> its listing
+  #read = []; // the list this tab read, without what the row kept
+  #revision; // the revision it lists
+  #shown = false; // the page on screen is another revision
   #held = new Set(); // fingerprints stored on the device
   #memory = new Map(); // fingerprint -> Blob, on a device that stores nothing
   #gone = new Set(); // deleted, until the person asks for them
@@ -119,16 +124,22 @@ class Media {
   }
 
   // The page was shown: take its list, which also counts as using it.
-  open(title, assets, after) {
+  open(title, assets, after, revision, held) {
     this.title = title;
-    this.#names = new Map(assets.map((asset) => [asset.name, asset]));
-    this.#files = [...new Map(assets.map((asset) => [asset.sha256, asset])).values()];
-    for (const sha of [...this.#waiters.keys()])
-      if (!this.#files.some((file) => file.sha256 === sha)) this.#give(sha, null);
+    this.#read = assets;
+    this.#revision = revision;
+    this.#shown = held;
+    this.#take(assets);
     this.#failed.clear();
     this.#lost.clear();
     this.#pardon();
     this.#refresh(after);
+  }
+
+  // These are the files of the page now.
+  #take(assets) {
+    this.#names = new Map(assets.map((asset) => [asset.name, asset]));
+    this.#files = [...new Map(assets.map((asset) => [asset.sha256, asset])).values()];
   }
 
   // Read the device again, then see that what is missing is fetched.
@@ -176,6 +187,10 @@ class Media {
   // when it is here, which for a deleted one is after the person asks; null for
   // a name the page does not list or a clip the server no longer has.
   take(name) {
+    return this.#ready.then(() => this.#taken(name)); // the row may name more
+  }
+
+  #taken(name) {
     const asset = this.#names.get(name);
     if (!asset) return Promise.resolve(null);
     return new Promise((resolve) => {
@@ -183,7 +198,7 @@ class Media {
         resolve(blob && (blob.type === asset.type ? blob : blob.slice(0, blob.size, asset.type)));
       const sha = asset.sha256;
       this.#waiters.set(sha, [...(this.#waiters.get(sha) ?? []), give]);
-      this.#ready.then(() => this.#serve(sha));
+      this.#serve(sha);
     });
   }
 
@@ -297,8 +312,16 @@ class Media {
 
   // What the device holds and what was deleted from it.
   async #sync() {
+    const row = await mdMediaOpen(this.key, this.id, {
+      title: this.title, assets: this.#read, revision: this.#revision, held: this.#shown,
+    });
+    // The names the row kept, and this tab's own over them.
+    const named = new Map(
+      [...(this.#shown ? row?.assets ?? [] : []), ...this.#read].map((a) => [a.name, a]),
+    );
+    this.#take([...named.values()]);
     const want = this.#files.map((file) => file.sha256);
-    const row = await mdMediaOpen(this.key, this.id, { title: this.title, want });
+    for (const sha of [...this.#waiters.keys()]) if (!want.includes(sha)) this.#give(sha, null);
     if (!row) this.#keeps = false;
     else {
       this.#unwanted = new Set(want.filter((sha) => !row.want.includes(sha)));

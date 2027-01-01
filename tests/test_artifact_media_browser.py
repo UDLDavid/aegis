@@ -1134,3 +1134,174 @@ def test_a_file_that_arrives_for_an_old_name_is_ignored(server, page):  # noqa: 
     page.wait_for_timeout(500)
     assert element.get_attribute("src") == src
     expect(element).to_have_attribute("data-asset", "b.mp4")
+
+
+# A page's list as the store takes it: one clip, named, on a revision.
+LISTS = """
+  const open = (revision, name, sha256, more = {}) => s.mdMediaOpen('k', 'a', {
+    title: 'r' + revision, revision, assets: name ? [{ name, sha256 }] : [], ...more });
+  const answer = (revision) => s.mdQueuePut({ qid: 'q', key: 'k', id: 'a', title: 'T',
+    draft: { revision, pending: [1] }, why: '' });
+"""
+
+
+def test_an_older_version_s_list_is_ignored(server, page):  # noqa: F811
+    home(page, server)
+    got = store(
+        page,
+        LISTS
+        + """
+      await open(2, 'b', 'y');
+      await put('y');
+      const row = await open(1, 'a', 'x');
+      const out = { want: row.want, title: row.title, clips: await clips(), old: await put('x') };
+      out.none = (await open(1, null)).want;
+      return out;
+    """,
+    )
+    assert got == {
+        "want": ["y"],
+        "title": "r2",
+        "clips": ["y"],
+        "old": "unwanted",
+        "none": ["y"],
+    }
+
+
+def test_answers_on_an_older_version_keep_its_clips(server, page):  # noqa: F811
+    home(page, server)
+    got = store(
+        page,
+        LISTS
+        + """
+      await open(1, 'a', 'x');
+      await put('x');
+      await answer(1);
+      const row = await open(2, 'b', 'y');
+      await put('y');
+      const out = { both: [row.want.sort(), row.assets.map((a) => a.name).sort()] };
+      // A version with no files at all.
+      out.empty = (await open(3, null)).want.sort();
+      out.clips = await clips();
+      // Sent or given up: the list is the page's own again.
+      await s.mdQueueDrop('q');
+      out.after = (await open(3, null)).want;
+      out.left = await clips();
+      out.stale = (await open(2, 'b', 'y')).want;
+      return out;
+    """,
+    )
+    assert got == {
+        "both": [["x", "y"], ["a", "b"]],
+        "empty": ["x", "y"],
+        "clips": ["x", "y"],
+        "after": [],
+        "left": [],
+        "stale": [],
+    }
+
+
+def test_a_tab_still_showing_an_older_version_keeps_its_clips(server, page):  # noqa: F811
+    home(page, server)
+    got = store(
+        page,
+        LISTS
+        + """
+      await open(2, 'b', 'y');
+      await put('y');
+      // Its answers are not in the store yet, or it could not store them.
+      const row = await open(1, 'a', 'x', { held: true });
+      const out = { want: row.want.sort(), title: row.title, put: await put('x') };
+      out.clips = await clips();
+      // Answers on the newest version ask for nothing older.
+      await answer(2);
+      await open(2, 'b', 'y');
+      out.pruned = await clips();
+      return out;
+    """,
+    )
+    assert got == {
+        "want": ["x", "y"],
+        "title": "r2",
+        "put": "kept",
+        "clips": ["x", "y"],
+        "pruned": ["y"],
+    }
+
+
+class HeldCall:
+    """Hold what the page sends for `op` until release(): the server takes it
+    after whatever happened meanwhile."""
+
+    def __init__(self, pg, op):
+        self.op, self.held, self.shut = op, [], True
+        pg.route_web_socket("**/ws", self.route)
+
+    def route(self, ws):
+        upstream = ws.connect_to_server()
+
+        def request(raw):
+            if self.shut and json.loads(raw).get("op") == self.op:
+                self.held.append((upstream, raw))
+            else:
+                upstream.send(raw)
+
+        ws.on_message(request)
+
+    def release(self):
+        self.shut = False
+        for upstream, raw in self.held:
+            upstream.send(raw)
+
+
+@pytest.mark.parametrize("later", [["b.mp4"], []], ids=["renamed", "removed"])
+def test_unsent_answers_keep_the_clips_of_their_version(server, page, later):  # noqa: F811
+    wire = HeldCall(page, "markdown.state")
+    md = FORM + "\n\n" + videos("a.mp4")
+    aid = media(page, server, {"a.mp4": clip(1)}, md=md, css=STYLE, js=PROGRAM)
+    line = page.locator(LINE)
+    expect(line).to_contain_text(ON_DEVICE, timeout=10_000)
+    form(page).fill("7")
+    waits(page, lambda: wire.held)
+    newer = {name: clip(2) for name in later}
+    republish(page, server, aid, FORM + "\n\n" + videos(*later), newer)
+    wire.release()
+    keep = page.get_by_role("button", name="Keep mine")
+    expect(keep).to_be_visible(timeout=10_000)
+    waits(page, lambda: stored(page) == shas(clip(1), *newer.values()))
+    expect(line).to_contain_text(ON_DEVICE, timeout=10_000)
+    plays(page, "a.mp4")
+    # A fresh tab only reads the newer list, and still shows the older page.
+    page.reload()
+    expect(keep).to_be_visible(timeout=10_000)
+    plays(page, "a.mp4")
+    assert stored(page) == shas(clip(1), *newer.values())
+    with page.expect_navigation():
+        page.get_by_role("button", name="Use published").click()
+    waits(page, lambda: stored(page) == shas(*newer.values()))
+
+
+def test_a_tab_left_behind_does_not_delete_the_new_clips(server, browser):  # noqa: F811
+    context = browser.new_context()
+    first = context.new_page()
+    wire = Deaf(first)
+    aid = media(first, server, {"a.mp4": clip(1)}, css=CLIP_CSS)
+    expect(first.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    second = context.new_page()
+    second.goto(first.url)
+    line = second.locator(LINE)
+    expect(line).to_contain_text(ON_DEVICE, timeout=10_000)
+    wire.deaf = True
+    republish(second, server, aid, videos("c.mp4"), {"c.mp4": clip(3)})
+    expect(second.locator(STATUS)).to_contain_text("Saved r2", timeout=10_000)
+    plays(second, "c.mp4")
+    assert stored(second) == shas(clip(3))
+    # Each press has the other tab read the row again, with its own older list.
+    line.get_by_role("button", name="Delete from this device").click()
+    expect(line).to_contain_text("Media deleted from this device")
+    second.wait_for_timeout(500)
+    line.get_by_role("button", name="Download again").click()
+    expect(line).to_contain_text(ON_DEVICE, timeout=10_000)
+    second.wait_for_timeout(1000)
+    assert stored(second) == shas(clip(3))
+    context.close()

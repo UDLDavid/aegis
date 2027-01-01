@@ -23,6 +23,8 @@ function mediaLine() {
   function draw(from) {
     media = from;
     const { state, done, total, bytes, of, held, failed } = media.status;
+    line.hidden = !media.synced || !total;
+    if (!total) return;
     const progress = `Media: ${done} of ${total} · ${mb(bytes)} of ${mb(of)} MB`;
     const here = held ? ` · ${mb(held)} MB on this device` : "";
     let text = {
@@ -38,7 +40,6 @@ function mediaLine() {
     if (said.textContent !== text) said.textContent = text;
     again.hidden = state !== "deleted";
     remove.hidden = !held && state !== "loading" && state !== "waiting";
-    line.hidden = !media.synced;
   }
   return { line, draw };
 }
@@ -176,11 +177,14 @@ export async function mountMarkdown(stage, key, id, upload) {
     });
   }
   function attach() {
-    const list = JSON.stringify(model.assets); // every read makes a new array
+    // Answers kept, or not yet refreshed: the page on screen is another version
+    // than the list, and its clips stay.
+    const held = model.listed !== draft.revision;
+    const list = JSON.stringify([model.assets, model.listed, held]); // every read makes a new array
     if (signal.aborted || list === listed) return;
     listed = list;
     stopListening?.();
-    media = openMedia(key, id, model.title, model.assets, model.kept);
+    media = openMedia(key, id, model.title, model.assets, model.kept, {revision: model.listed, held});
     if (!media) return clips.line.remove();
     controls.after(clips.line);
     stopListening = media.listen(redraw);

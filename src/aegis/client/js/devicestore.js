@@ -292,19 +292,23 @@ export const mdQueueFor = async (key, id) =>
 export const mdQueueAll = async () => oldestFirst(await run("mdqueue", "readonly", (os) => os.getAll()));
 
 // The clips, for markdown-media.js. `mdmedia` holds one row per page, {key, id,
-// page, title, want, gone, why, used_at}: the fingerprints its newest list
-// names, those deleted from this device and not asked for again, and why ("",
-// "sent", "person", "age" or "space"). `mdclips` holds the clips themselves,
+// page, title, revision, assets, want, gone, why, used_at}: the newest list seen
+// and the revision it lists, the fingerprints wanted, those deleted from this
+// device and not asked for again, and why ("", "sent", "person", "age" or
+// "space"). While the person has answers on another revision, or a tab still
+// shows one, `assets` and `want` also keep what was there before. A page that
+// lost all its files keeps its row, with nothing wanted, so an older list does
+// not bring them back. `mdclips` holds the clips themselves,
 // {key, id, page, sha256, name, size, blob}, one per page and fingerprint. A
 // clip is written only once it is whole and only while its row wants it, in one
 // transaction over both stores, so a download that ends late stores nothing.
 const MEDIA = ["mdmedia", "mdclips"];
 // True once the transaction committed. The count only gives `run` an answer
 // that is never null.
-const committed = async (fn) =>
-  (await run(MEDIA, "readwrite", (media, clips) => {
-    fn(media, clips);
-    return media.count();
+const committed = async (fn, stores = MEDIA) =>
+  (await run(stores, "readwrite", (...os) => {
+    fn(...os);
+    return os[0].count();
   })) !== null;
 const then = (req, fn) => req.addEventListener("success", () => fn(req.result));
 // Delete the page's clips except those `keep` names, without reading them.
@@ -313,17 +317,40 @@ const dropClips = (clips, page, keep = new Set()) =>
     for (const k of keys) if (!keep.has(k)) clips.delete(k);
   });
 
-// The page as it is now: its newest list, and used just now. Answers its row.
-export async function mdMediaOpen(key, id, { title, want }) {
+// The page as a tab sees it, used just now: `assets` is the list of `revision`,
+// and `held` says the tab shows another revision. A list older than the row's
+// changes nothing, unless that tab's page still needs it. Answers the row.
+export async function mdMediaOpen(key, id, {
+  title, assets = [], want = assets.map((asset) => asset.sha256), revision = 0, held = false,
+}) {
   const page = pageKey(key, id);
-  let row = null;
-  const done = await committed((media, clips) =>
-    then(media.get(page), (was) => {
-      const gone = (was?.gone ?? []).filter((sha256) => want.includes(sha256));
-      row = { key, id, page, title, want, gone, why: gone.length ? was.why : "", used_at: Date.now() };
+  let row = { want: [], gone: [], why: "" };
+  const done = await committed((media, clips, queue) =>
+    then(media.get(page), (was) => then(queue.index("page").getAll(page), (queued) => {
+      const older = was?.revision > revision;
+      const latest = older ? was.revision : revision;
+      const both = held ||
+        queued.some(({ draft }) => draft?.pending?.length && draft.revision !== latest);
+      if (older && !both) {
+        row = { ...was, used_at: Date.now() };
+        media.put(row, page);
+        return;
+      }
+      const before = older || both ? was : null;
+      const named = new Map(
+        [...(before?.assets ?? []), ...assets].map((asset) => [asset.name, asset]),
+      );
+      const wanted = [...new Set([...(before?.want ?? []), ...want])];
+      if (!wanted.length && !was) return; // a page that never had files
+      const gone = (was?.gone ?? []).filter((sha256) => wanted.includes(sha256));
+      row = {
+        key, id, page, title: older ? was.title : title, revision: latest,
+        assets: [...named.values()], want: wanted, gone, why: gone.length ? was.why : "",
+        used_at: Date.now(),
+      };
       media.put(row, page);
-      dropClips(clips, page, new Set(want.map((sha256) => pageKey(page, sha256))));
-    }));
+      dropClips(clips, page, new Set(wanted.map((sha256) => pageKey(page, sha256))));
+    })), [...MEDIA, "mdqueue"]);
   return done ? row : null;
 }
 
