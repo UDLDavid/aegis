@@ -14,6 +14,13 @@
 // asks for are downloaded, and are held in memory; the next open tries the
 // device again.
 //
+// The clips go by themselves: after a Send the server accepted, when the page is
+// closed or its session archived (artifacts.js says both), after KEEP_MS
+// without opening the page (sweepMedia, once per page load, before the first
+// download), and, over KEEP_BYTES in all, those of the pages used longest ago,
+// before a page downloads. All of them go through dropMedia, and none of them
+// can reach an answer. The page on screen keeps playing what its frame holds.
+//
 // Another tab can hold a newer list of the page, or have forgotten the page: a
 // clip that arrives and is no longer asked for is left out until the row is
 // read again, and the round ends, which frees the lock for the tab that knows.
@@ -32,13 +39,16 @@
 // its list changes.
 
 import {
-  mdClipGet, mdClipPut, mdClipsFor, mdMediaAgain, mdMediaDrop, mdMediaOpen,
+  mdClipGet, mdClipPut, mdClipsFor, mdMediaAgain, mdMediaAll, mdMediaDrop, mdMediaGet, mdMediaOpen,
+  mdMediaSweep,
 } from "./devicestore.js";
 
 const LANES = 3;
 const STALL_MS = 30000;
 const RETRY_MS = 15000;
 const DAMAGED_TRIES = 3;
+export const KEEP_MS = 7 * 24 * 3600 * 1000;
+export const KEEP_BYTES = 300 * 1024 * 1024;
 // The one shape /files and /via serve: a linked server's list is not trusted to
 // name any other address on this origin.
 const SENT = /^\/files\/[A-Za-z0-9_-]+\/[^/?#]+$/;
@@ -47,12 +57,45 @@ let base = () => ""; // key -> "" or /via/<server>
 let reachable = () => true; // key -> whether its server answers now
 let moved = 0; // when the last byte of a clip arrived
 let asked = false; // for storage the browser will not clear, once per page load
+let swept = null; // sweepMedia's one run
 const tabs = globalThis.BroadcastChannel ? new BroadcastChannel("aegis.media") : null;
-if (tabs) tabs.onmessage = ({ data }) => medias.get(data?.page)?.heard(data);
+if (tabs)
+  tabs.onmessage = ({ data }) => {
+    if (data?.forgotten) forget(data.page);
+    else medias.get(data?.page)?.heard(data);
+  };
 
 export function setupMedia(opts) {
   base = opts.base ?? base;
   reachable = opts.reachable ?? reachable;
+  sweepMedia();
+}
+
+// This tab's Media of a page that is gone, which would bring its row back.
+function forget(page) {
+  medias.get(page)?.stop();
+  medias.delete(page);
+}
+
+// Delete the page's clips from this device and remember why, so they wait for
+// the person; `why` null forgets the page, which is gone. Every tab hears.
+export async function dropMedia(key, id, why) {
+  const page = pageOf(key, id);
+  // The row first: the tab that gets the download next reads it there.
+  await mdMediaDrop(key, id, why);
+  if (why === null) forget(page);
+  else medias.get(page)?.dropped(why);
+  tabs?.postMessage({ page, [why === null ? "forgotten" : "dropped"]: true });
+}
+
+// What nothing claims, then the pages not opened for KEEP_MS.
+export function sweepMedia() {
+  return (swept ??= (async () => {
+    await mdMediaSweep();
+    const old = Date.now() - KEEP_MS;
+    for (const { key, id, page, bytes, used_at } of await mdMediaAll())
+      if (bytes && used_at < old && !medias.has(page)) await dropMedia(key, id, "age");
+  })().catch((error) => console.warn("aegis: media", error)));
 }
 
 // The servers of the sessions `own` accepts were heard: what failed is tried now.
@@ -117,6 +160,7 @@ class Media {
   #listeners = new Set();
   #ready = Promise.resolve(); // the sync under way, or the last one
   #pumping = null;
+  #stopped = false; // the page is gone, or has no files
 
   constructor(key, id) {
     this.key = key;
@@ -150,6 +194,7 @@ class Media {
   // Read the device again, then see that what is missing is fetched.
   #refresh(after) {
     this.#ready = this.#ready
+      .then(() => swept)
       .then(() => after)
       .then(() => this.#sync())
       .catch((error) => console.warn("aegis: media", error));
@@ -233,13 +278,21 @@ class Media {
   }
 
   // The person deletes the page's clips from this device.
-  async remove() {
-    this.#forget("person");
-    await mdMediaDrop(this.key, this.id, "person");
-    this.#tell({ dropped: true });
+  remove() {
+    return dropMedia(this.key, this.id, "person");
+  }
+
+  // dropMedia took them.
+  dropped(why) {
+    // A device that stores nothing has nothing to give up: what the frame asks
+    // for goes on coming into memory.
+    if (!this.#keeps) return void this.#held.clear();
+    this.#forget(why);
+    this.#refresh();
   }
 
   stop() {
+    this.#stopped = true;
     for (const { stop } of this.#partial.values()) stop.abort();
     for (const sha of [...this.#waiters.keys()]) this.#give(sha, null);
     this.#files = [];
@@ -317,6 +370,7 @@ class Media {
 
   // What the device holds and what was deleted from it.
   async #sync() {
+    if (this.#stopped) return;
     const row = await mdMediaOpen(this.key, this.id, {
       title: this.title, assets: this.#read, revision: this.#revision, held: this.#shown,
     });
@@ -330,7 +384,8 @@ class Media {
     if (!row) this.#keeps = false;
     else {
       this.#unwanted = new Set(want.filter((sha) => !row.want.includes(sha)));
-      this.#gone = new Set(row.gone);
+      // Nothing waits for the person on a device that stores nothing.
+      this.#gone = new Set(this.#keeps ? row.gone : []);
       this.why = row.why;
     }
     await this.#list();
@@ -392,7 +447,15 @@ class Media {
     };
     const run = async () => {
       const round = (this.#round = { over: false });
-      if (this.#keeps) await this.#list(); // the tab before this one stored some
+      if (this.#keeps) {
+        // The tab before this one may have deleted or stored some.
+        const row = await mdMediaGet(this.key, this.id);
+        if (!row) return forget(this.page);
+        this.#gone = new Set(row.gone);
+        this.why = row.why;
+        await this.#list();
+        await this.#room();
+      }
       this.#changed();
       await Promise.all(Array.from({ length: LANES }, () => lane(round)));
     };
@@ -410,6 +473,19 @@ class Media {
           console.warn("aegis: media", error);
         },
       );
+  }
+
+  // Before downloading: the pages used longest ago give up their clips until
+  // what this one wants fits with what the others hold.
+  async #room() {
+    const others = (await mdMediaAll()).filter((row) => row.page !== this.page && row.bytes);
+    let total = others.reduce((sum, row) => sum + row.bytes, 0);
+    for (const { sha256: sha, size } of this.#files) if (!this.#gone.has(sha)) total += size;
+    for (const { key, id, bytes } of others) {
+      if (total <= KEEP_BYTES) return;
+      await dropMedia(key, id, "space");
+      total -= bytes;
+    }
   }
 
   async #fetch(file) {

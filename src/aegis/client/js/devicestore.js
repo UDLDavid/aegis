@@ -119,7 +119,17 @@ export async function clearDevice() {
 // The outbox store, for outbox.js: one draft per session key. Every change is
 // one read-modify-write transaction, so two tabs, or a flush and a typed
 // message, never overwrite each other.
-export const outboxDelete = (key) => run("outbox", "readwrite", (os) => os.delete(key));
+export const outboxDelete = (key) =>
+  inTurn(key, () => run("outbox", "readwrite", (os) => os.delete(key)));
+
+// Appends and discards of one draft go one at a time, so one that is waiting
+// for room is not overtaken by the next.
+const turns = new Map(); // key -> the last one asked for
+function inTurn(key, fn) {
+  const next = (turns.get(key) ?? Promise.resolve()).then(fn);
+  turns.set(key, next);
+  return next;
+}
 
 // `fn(draft or undefined)` returns the draft to store, or null to delete it,
 // or undefined to leave it; answers what was there before.
@@ -138,14 +148,25 @@ const outboxChange = (key, fn) =>
 // is being sent, kept aside in `more` (with the revision its writer saw) to
 // become the next draft once the send settles. `nonce` is that of a send that
 // went out and got no answer: kept only while the draft is that text alone,
-// since the server answers a nonce it has seen with its first delivery.
-export const outboxAppend = (key, text, rev, nonce) =>
-  outboxChange(key, (d) => {
+// since the server answers a nonce it has seen with its first delivery. Like an
+// answer, it takes clips away on a device that will not store it.
+export const outboxAppend = (key, text, rev, nonce) => {
+  const append = (d) => {
     if (!d) return { text, rev, written_at: Date.now(), state: "queued", ...(nonce && { nonce }) };
     if (d.state === "sending") return { ...d, more: d.more ? `${d.more}\n\n${text}` : text, moreRev: d.moreRev ?? rev };
     const { nonce: _, ...rest } = d;
     return { ...rest, text: `${d.text}\n\n${text}` };
-  });
+  };
+  // outboxChange answers what was there, which for a new draft is the same
+  // nothing as a failure: ask whether the transaction committed.
+  const put = async () =>
+    (await run("outbox", "readwrite", (os) => {
+      const req = os.get(key);
+      req.addEventListener("success", () => os.put(append(req.result), key));
+      return os.count();
+    })) !== null;
+  return inTurn(key, () => withRoom(put));
+};
 
 // Mark a draft as being sent if `ok(draft)` holds, judged inside the same
 // transaction; answers the draft as it was, or null when it did not hold (say,
@@ -216,22 +237,28 @@ export const mdPageGet = (key, id) => run("mdpages", "readonly", (os) => os.get(
 // gives way to it, so it cannot undo it or bring back what was dropped since.
 const written = new Map(); // store and key -> the promise of that write
 
-// Store an answer, true once it is committed. When the device will not take it,
-// clips go, one page at a time, the longest unused first: never anything else.
+// Run `put` until it answers true. Each time the device will not take what the
+// person wrote, one page's clips go, the longest unused first: never anything
+// else. `overtaken` answers a newer write of the same record, which then stands
+// for this one.
+async function withRoom(put, overtaken = () => null) {
+  if (await put()) return true;
+  for (const { key, id, page, bytes } of await mdMediaAll()) {
+    if (!bytes) continue;
+    await mdMediaDrop(key, id, "space");
+    tellDropped(page);
+    const newer = overtaken();
+    if (newer) return newer;
+    if (await put()) return true;
+  }
+  return false;
+}
+
+// Store an answer, true once it is committed.
 function keepAnswer(store, k, record) {
   const at = `${store}\n${k}`;
   const put = async () => (await run(store, "readwrite", (os) => os.put(record, k))) !== null;
-  const mine = (async () => {
-    if (await put()) return true;
-    for (const { key, id, page, bytes } of await mdMediaAll()) {
-      if (!bytes) continue;
-      await mdMediaDrop(key, id, "space");
-      tellDropped(page);
-      if (written.get(at) !== mine) return written.get(at);
-      if (await put()) return true;
-    }
-    return false;
-  })();
+  const mine = withRoom(put, () => written.get(at) !== mine && written.get(at));
   written.set(at, mine);
   return mine;
 }
@@ -374,6 +401,18 @@ export async function mdClipPut(key, id, { sha256, name, size, blob }) {
     }));
   return done ? answer : "refused";
 }
+
+export const mdMediaGet = (key, id) => run("mdmedia", "readonly", (os) => os.get(pageKey(key, id)));
+
+// Delete the clips no row claims: nothing else would ever free them.
+export const mdMediaSweep = () =>
+  committed((media, clips) =>
+    then(media.getAll(), (rows) => {
+      const claimed = new Set(rows.flatMap((row) => row.want.map((sha256) => pageKey(row.page, sha256))));
+      then(clips.getAllKeys(), (keys) => {
+        for (const k of keys) if (!claimed.has(k)) clips.delete(k);
+      });
+    }));
 
 export const mdClipGet = (key, id, sha256) =>
   run("mdclips", "readonly", (os) => os.get(pageKey(pageKey(key, id), sha256)));

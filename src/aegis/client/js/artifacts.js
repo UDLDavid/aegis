@@ -24,11 +24,11 @@
 
 import { canvasOf, setupCanvas } from "./canvas-doc.js";
 import { stageFile } from "./attach.js";
-import { pageStateAll, pageStateDrop, pageStatePut } from "./devicestore.js";
+import { mdMediaAll, pageStateAll, pageStateDrop, pageStatePut } from "./devicestore.js";
 import {
   PARKED, UNREACHED, flushQueues, sending, setupQueues, unsentFor,
 } from "./markdown-queue.js";
-import { movedAt, resumeMedia, setupMedia } from "./markdown-media.js";
+import { dropMedia, movedAt, resumeMedia, setupMedia } from "./markdown-media.js";
 import { unsentPanel } from "./markdown-unsent.js";
 import { cancelAsk, choose } from "./dialog.js";
 import { markNeedsNet } from "./net.js";
@@ -149,7 +149,10 @@ export function setup(opts) {
   local = opts.local ?? local;
   setupMedia({ base: opts.via, reachable: opts.reachable });
   call = opts.call; // (op, params, key) -> Promise; key names the session
-  setupQueues({ call: queueCall, changed: redrawUnsent });
+  setupQueues({
+    call: queueCall, changed: redrawUnsent,
+    accepted: (key, id) => dropMedia(key, id, "sent"),
+  });
   entryOf = opts.entry;
   keyNow = opts.key;
   setupCanvas(call, keyNow, waitOnline, opts.confirmVersion);
@@ -610,6 +613,18 @@ export async function flushMarkdown(own = () => true) {
         },
       },
     });
+}
+
+// The sessions `own` accepts that `has` does not are archived or deleted, and
+// the server has deleted their pages' files: the clips here go too.
+export async function sessionsChanged(own, has) {
+  for (const { key, id } of await mdMediaAll())
+    if (own(key) && !has(key)) await dropMedia(key, id, null);
+}
+
+// A page's card drawn closed: its clips go.
+export function forgetMedia(id, key = keyNow()) {
+  if (key) dropMedia(key, id, null);
 }
 
 // Ended documents have no executable bridge or editor. Keep the saved

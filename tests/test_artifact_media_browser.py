@@ -12,19 +12,26 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect
 
 from .test_artifact_assets import VIDEO, clip
-from .test_artifact_autosave_browser import queued, tool, unqueued
+from .test_artifact_autosave_browser import click, queued, tool, unqueued
 from .test_artifact_bridge_browser import FORM, PROGRAM, STYLE, form
 from .test_artifact_offline_open_browser import (
+    ASKS,
+    BACK,
     NO_STORE,
+    QUEUED,
     ROW,
     STORE,
     Net,
     bare,
+    elsewhere,
+    fleet,
     home,
     last_answer,
+    rows,
 )
 from .test_browser import (  # noqa: F401
     browser,
+    close_session,
     linked,
     page,
     server,
@@ -38,6 +45,7 @@ MB = 1024 * 1024
 LINE = ".markdown-media"
 STATUS = ".markdown-stage .canvas-controls [role=status]"
 ON_DEVICE = "Media on this device · "
+DELETED = "Media deleted from this device"
 CLIP_CSS = "video{display:block;width:160px;height:120px}"
 
 # The database as part 1 built it (#1312), with a row in every store.
@@ -1345,3 +1353,356 @@ def test_a_page_without_files_gets_no_media_line_from_a_conflict(server, page): 
     expect(page.get_by_role("button", name="Keep mine")).to_be_visible(timeout=10_000)
     page.wait_for_timeout(500)
     expect(page.locator(LINE)).to_have_count(0)
+
+
+# -- The device cleans up by itself ------------------------------------------
+
+
+def answering(pg, srv, clips: dict[str, bytes]) -> str:
+    """A page with a form to answer and send, above its clips."""
+    md = FORM + "\n\n" + videos(*clips)
+    return media(pg, srv, clips, md=md, css=STYLE + CLIP_CSS, js=PROGRAM)
+
+
+def pages(pg) -> dict:
+    """What the device holds of each page's clips: id -> [why, bytes]."""
+    got = pg.evaluate("async () => (await %s).mdMediaAll()" % STORE)
+    return {row["id"]: [row["why"], row["bytes"]] for row in got}
+
+
+# Set `field` of the row of page `id` in `name` to that many days ago.
+AGE = """([name, field, id, days]) => new Promise((resolve, reject) => {
+  const req = indexedDB.open('aegis');
+  req.onsuccess = () => {
+    const db = req.result;
+    const tx = db.transaction(name, 'readwrite');
+    tx.objectStore(name).openCursor().onsuccess = (ev) => {
+      const cursor = ev.target.result;
+      if (!cursor) return;
+      if (cursor.value.id === id)
+        cursor.update({ ...cursor.value, [field]: Date.now() - days * 86400000 });
+      cursor.continue();
+    };
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onerror = () => reject(tx.error);
+  };
+})"""
+
+
+def age(pg, aid, days, store="mdmedia", field="used_at") -> None:
+    pg.evaluate(AGE, [store, field, aid, days])
+
+
+def fake(pg, aid: str, size: int, days: float) -> None:
+    """A page the device holds `size` bytes of, last used `days` ago: the rules
+    read the size written beside a clip, not its blob. It is of a server this
+    client does not link, so no snapshot says its session is gone."""
+    store(
+        pg,
+        """
+      await s.mdMediaOpen('away/k', arg.id, { title: arg.id, want: ['f'] });
+      await s.mdClipPut('away/k', arg.id,
+        { sha256: 'f', name: 'f.mp4', size: arg.size, blob: new Blob(['x']) });
+    """,
+        {"id": aid, "size": size},
+    )
+    age(pg, aid, days)
+
+
+def test_an_accepted_send_deletes_the_clips(server, page):  # noqa: F811
+    answering(page, server, big("a.mp4"))
+    line = page.locator(LINE)
+    plays(page, "a.mp4")
+    form(page).fill("7")
+    click(page, "Send to Agent")
+    expect(page.locator(STATUS)).to_have_text("Accepted")
+    expect(line).to_contain_text(DELETED + " after your Send")
+    assert kept(page) == 0
+    plays(page, "a.mp4")  # the page on screen keeps what it holds
+    asked = requested(page)
+    page.reload()
+    expect(line).to_contain_text(DELETED + " after your Send")
+    expect(video(page, "a.mp4")).to_have_attribute("data-asset-state", "waiting")
+    assert not asked
+    line.get_by_role("button", name="Download again").click()
+    plays(page, "a.mp4")
+    expect(line).to_contain_text(ON_DEVICE + "1.0 MB")
+    assert len(asked) == 1
+
+
+def test_a_send_takes_nothing_from_a_device_that_stores_nothing(server, browser):  # noqa: F811
+    context = browser.new_context()
+    context.add_init_script(NO_STORE)
+    pg = context.new_page()
+    # b is on the page only once the button adds it, after the Send.
+    later = """
+    document.querySelector("#add").onclick = () => {
+      const v = document.createElement("video");
+      v.dataset.asset = "b.mp4";
+      document.body.append(v);
+    };"""
+    md = FORM + '\n\n<button id="add">Add</button>\n\n' + videos("a.mp4")
+    media(
+        pg,
+        server,
+        {"a.mp4": clip(1), "b.mp4": clip(2)},
+        md=md,
+        css=STYLE + CLIP_CSS,
+        js=PROGRAM + later,
+    )
+    plays(pg, "a.mp4")
+    form(pg).fill("7")
+    click(pg, "Send to Agent")
+    expect(pg.locator(STATUS)).to_have_text("Accepted")
+    frame(pg).get_by_role("button", name="Add").click()
+    plays(pg, "b.mp4")
+    context.close()
+
+
+def test_a_send_with_answers_still_waiting_keeps_them(server, page):  # noqa: F811
+    aid = answering(page, server, big("a.mp4"))
+    expect(page.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    # Another tab's answers of this page, which nothing has taken.
+    store(
+        page,
+        """
+      const [row] = await s.mdMediaAll();
+      await s.mdQueuePut({ qid: 'other', key: row.key, id: row.id, title: 'T',
+        draft: { revision: 1, pending: [{ value: { qty: 1 } }] }, why: 'closed' });
+    """,
+    )
+    form(page).fill("7")
+    click(page, "Send to Agent")
+    expect(page.locator(STATUS)).to_have_text("Accepted")
+    page.wait_for_timeout(1000)
+    assert pages(page) == {aid: ["", len(clip(1, MB))]}
+    expect(page.locator(LINE)).to_contain_text(ON_DEVICE)
+
+
+def test_a_send_that_goes_out_from_the_fleet_deletes_them(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = answering(pg, server, big("a.mp4"))
+    expect(pg.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    net.cut()
+    form(pg).fill("4")
+    queued(pg, '"qty":4')
+    click(pg, "Send to Agent")
+    expect(pg.locator(STATUS)).to_have_text(QUEUED)
+    queued(pg, "nonce")
+    pg.close()
+    tab = fleet(context, server)
+    net.restore()
+    expect(tab.locator(".toast", has_text="Sent: Report")).to_be_visible(timeout=BACK)
+    waits(tab, lambda: pages(tab) == {aid: ["sent", 0]})
+    context.close()
+
+
+@pytest.mark.parametrize("how", ["close", "archive", "archive on screen"])
+def test_closing_the_page_or_archiving_deletes_them(server, browser, how):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = answering(pg, server, big("a.mp4"))
+    expect(pg.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    other = elsewhere(browser, context, pg.url)
+    if how != "archive on screen":
+        net.cut()
+        form(pg).fill("4")
+        queued(pg, '"qty":4')
+    if how == "close":
+        tool(other, "close", 3, id=aid)
+        net.restore()
+        tab = pg
+        expect(tab.locator(".acard .unsent")).to_contain_text('"qty": 4', timeout=BACK)
+    elif how == "archive":
+        pg.close()
+        close_session(other)
+        net.restore()
+        tab = fleet(context, server)
+        expect(tab.locator(".toast", has_text=ASKS)).to_be_visible(timeout=BACK)
+    else:
+        close_session(other)
+        tab = pg
+    waits(tab, lambda: pages(tab) == {} and stored(tab) == [], timeout=15)
+    if how != "archive on screen":
+        assert [row["id"] for row in rows(tab)] == [aid]  # the answer is kept
+    other.close()
+    context.close()
+
+
+def test_a_page_closed_elsewhere_is_forgotten_in_every_tab(server, browser):  # noqa: F811
+    context = browser.new_context()
+    gate = Gate(context)
+    first = context.new_page()
+    aid = media(first, server, {"a.mp4": clip(1)}, css=CLIP_CSS)
+    waits(first, lambda: len(gate.held) == 1)
+    second = context.new_page()
+    second.goto(first.url)
+    expect(second.locator(LINE)).to_contain_text("Media: 0 of 1", timeout=10_000)
+    # The first tab goes on downloading with no card of the page on screen.
+    first.evaluate("location.hash = '#fleet'")
+    first.wait_for_selector("#a2[data-view=fleet]")
+    tool(second, "close", 3, id=aid)
+    waits(second, lambda: pages(second) == {})
+    gate.open()
+    second.wait_for_timeout(2000)
+    assert pages(second) == {} and stored(second) == []
+    assert gate.names == ["a.mp4"]
+    context.close()
+
+
+def test_seven_days_unopened_deletes_and_offline_use_counts(server, browser):  # noqa: F811
+    context = browser.new_context()
+    pg = context.new_page()
+    aid = media(pg, server, big("a.mp4"), css=CLIP_CSS)
+    expect(pg.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    wait_for_device_copy(pg)
+    pg.wait_for_timeout(2500)  # the transcript's save
+    url = pg.url
+    pg.close()
+    server.stop()
+    tab = context.new_page()
+    tab.goto(url)
+    plays(tab, "a.mp4")
+    used = "async () => (await (await %s).mdMediaAll())[0].used_at" % STORE
+    age(tab, aid, 6)
+    old = tab.evaluate(used)
+    tab.reload()  # opening it with no connection counts
+    plays(tab, "a.mp4")
+    waits(tab, lambda: tab.evaluate(used) > old + 86_400_000)
+    age(tab, aid, 1)
+    age(tab, aid, 9, store="mdpages", field="opened_at")
+    fake(tab, "old", 10, 8)
+    tab.reload()
+    waits(tab, lambda: pages(tab)["old"] == ["age", 0])
+    plays(tab, "a.mp4")
+    expect(tab.locator(LINE)).to_contain_text(ON_DEVICE + "1.0 MB")
+    server.start()
+    context.close()
+
+
+def test_over_300_mb_the_page_used_longest_ago_goes(server, page):  # noqa: F811
+    home(page, server)
+    fake(page, "older", 180 * MB, 2)
+    fake(page, "newer", 120 * MB, 1)
+    aid = media(page, server, big("a.mp4"))
+    expect(page.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    assert pages(page) == {
+        "older": ["space", 0],
+        "newer": ["", 120 * MB],
+        aid: ["", len(clip(1, MB))],
+    }
+
+
+# A clip written past the store's own checks, and the keys of all of them.
+ORPHAN = """([page, sha256]) => new Promise((resolve) => {
+  const req = indexedDB.open('aegis');
+  req.onsuccess = () => {
+    const db = req.result;
+    const tx = db.transaction('mdclips', 'readwrite');
+    const [key, id] = page.split('\\n');
+    tx.objectStore('mdclips').put(
+      { key, id, page, sha256, name: 'o', size: 1, blob: new Blob(['x']) }, page + '\\n' + sha256);
+    tx.oncomplete = () => { db.close(); resolve(true); };
+  };
+})"""
+
+
+def test_clips_no_page_claims_go_at_start(server, page):  # noqa: F811
+    media(page, server, {"a.mp4": clip(1)})
+    expect(page.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    mine = page.evaluate("async () => (await (await %s).mdMediaAll())[0].page" % STORE)
+    page.evaluate(ORPHAN, ["k\nnobody", "x"])
+    page.evaluate(ORPHAN, [mine, "unwanted"])
+    keys = """() => new Promise((resolve) => {
+      const req = indexedDB.open('aegis');
+      req.onsuccess = () => {
+        const db = req.result;
+        const all = db.transaction('mdclips').objectStore('mdclips').getAllKeys();
+        all.onsuccess = () => { db.close(); resolve(all.result.map((k) => k.split('\\n').pop())); };
+      };
+    })"""
+    assert len(page.evaluate(keys)) == 3
+    page.evaluate("location.hash = '#fleet'")
+    page.reload()
+    waits(page, lambda: page.evaluate(keys) == shas(clip(1)))
+
+
+@pytest.mark.parametrize("presses", ["the tab that downloads", "the other tab"])
+def test_delete_from_this_device_stops_the_download(server, browser, presses):  # noqa: F811
+    context = browser.new_context()
+    held = []
+
+    def answer(route):
+        if route.request.url.endswith("a.mp4"):
+            route.continue_()
+        else:
+            held.append(route)
+
+    context.route("**/files/**", answer)
+    first = context.new_page()
+    media(first, server, big("a.mp4", "b.mp4", "c.mp4"), css=CLIP_CSS)
+    waits(first, lambda: len(held) == 2)
+    second = context.new_page()
+    second.goto(first.url)
+    for tab in (first, second):
+        expect(tab.locator(LINE)).to_contain_text("Media: 1 of 3", timeout=10_000)
+    tab = first if presses == "the tab that downloads" else second
+    tab.locator(LINE).get_by_role("button", name="Delete from this device").click()
+    for tab in (first, second):
+        expect(tab.locator(LINE)).to_contain_text(DELETED + " · 3.0 MB to download")
+    for route in held:
+        with suppress(PlaywrightError):  # its tab gave the request up
+            route.continue_()
+    second.wait_for_timeout(1500)
+    assert stored(second) == [] and len(held) == 2
+    context.close()
+
+
+def test_no_cleanup_touches_an_answer(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    answering(pg, server, big("a.mp4"))
+    expect(pg.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    net.cut()
+    form(pg).fill("4")
+    queued(pg, '"qty":4')
+    mine = lambda: [(r["qid"], r["id"], r["draft"], r["why"]) for r in rows(pg)]  # noqa: E731
+    before = mine()
+    store(
+        pg,
+        """
+      const media = await import('/static/js/markdown-media.js');
+      const [row] = await s.mdMediaAll();
+      for (const why of ['sent', 'person', 'space', 'age', null])
+        await media.dropMedia(row.key, row.id, why);
+      await (await import('/static/js/artifacts.js')).sessionsChanged(() => true, () => false);
+    """,
+    )
+    assert pages(pg) == {} and mine() == before
+    fake(pg, "stale", 10, 8)  # and the sweep of the next start
+    pg.reload()
+    waits(pg, lambda: pages(pg)["stale"] == ["age", 0])
+    assert mine() == before
+    context.close()
+
+
+def test_a_message_written_offline_takes_the_room_of_clips(server, page):  # noqa: F811
+    home(page, server)
+    got = store(
+        page,
+        """
+      await s.mdMediaOpen('k', 'a', { title: 'T', want: ['x'] });
+      await put('x');
+      %s
+      await Promise.all([s.outboxAppend('k', 'one', 1), s.outboxAppend('k', 'two', 1)]);
+      const out = { text: (await s.outboxAll()).map(([, d]) => d.text), clips: await clips() };
+      out.why = (await s.mdMediaAll())[0].why;
+      return out;
+    """
+        % FULL_DEVICE,
+    )
+    assert got == {"text": ["one\n\ntwo"], "clips": [], "why": "space"}

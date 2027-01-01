@@ -1080,6 +1080,9 @@ function sessionHandlers(server) {
       artifacts.flushPages((key) => app.forKey(key).server === server);
       // And the answers and Sends a Markdown page could not deliver.
       artifacts.flushMarkdown((key) => app.forKey(key).server === server);
+      // Pages of sessions archived while this device was away give up their clips.
+      artifacts.sessionsChanged(
+        (key) => app.forKey(key).server === server, (key) => app.state.sessions.has(key));
     },
     (ops) => {
       for (const op of ops) {
@@ -1103,8 +1106,10 @@ function sessionHandlers(server) {
           app.noteTurn(k, held, w);
           changed.add(k);
         } else if (op.remove !== undefined) {
-          app.state.sessions.delete(app.keyOf(server, op.remove));
+          const left = app.keyOf(server, op.remove);
+          app.state.sessions.delete(left);
           setChanged = true;
+          artifacts.sessionsChanged((key) => key === left, (key) => app.state.sessions.has(key));
           // The server archives a session before it publishes the removal, so
           // this is the moment the archive gains a row, wherever it was closed.
           // A close carries the row; anything else reads the page again.

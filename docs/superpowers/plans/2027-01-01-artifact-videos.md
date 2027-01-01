@@ -434,7 +434,7 @@ def test_a_new_version_downloads_only_what_changed(server, browser):
   - `sweepMedia()`: once per page load, before the first download. `KEEP_MS = 7 * 24 * 3600 * 1000`, `KEEP_BYTES = 300 * 1024 * 1024`
   - `artifacts.sessionsChanged(own, has)`: drops the media of every page whose session `own` accepts and `has` does not
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Ages and totals are made by writing rows with an old `used_at`, or a large `size` beside a small blob: the rules read those fields.
 
@@ -473,9 +473,9 @@ def test_no_cleanup_touches_an_answer(server, browser):
     # Each rule in turn with a queued answer: mdQueueAll is the same before and after.
 ```
 
-- [ ] **Step 2: Run them and see them fail.** Run: `uv run pytest -q tests/test_artifact_media_browser.py -k "delete or keeps or seven or over_300 or claims or cleanup"`
+- [x] **Step 2: Run them and see them fail.** Run: `uv run pytest -q tests/test_artifact_media_browser.py -k "delete or keeps or seven or over_300 or claims or cleanup"`
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 - `sweepMedia`: clips with no `mdmedia` row, or not in its `want`, then pages past `KEEP_MS`. A page open in this tab is never swept.
 - Space: before a page's first download, add what it wants to what the others hold, and `dropMedia(..., "space")` from the oldest `used_at` until it fits.
@@ -483,9 +483,9 @@ def test_no_cleanup_touches_an_answer(server, browser):
 - Archive: a `sessions` snapshot, or a `remove` patch, calls `sessionsChanged`. Close: drawing a Markdown card that is not live calls `dropMedia(key, id, null)`.
 - After a Send the page on screen keeps playing what it holds. The device gets the space back when the page is left.
 
-- [ ] **Step 4: Run the whole file, then `tests/test_artifact_offline_open_browser.py` and `tests/test_artifact_delivery_browser.py` side by side.** Expected: PASS.
+- [x] **Step 4: Run the whole file, then `tests/test_artifact_offline_open_browser.py` and `tests/test_artifact_delivery_browser.py` side by side.** Expected: PASS.
 
-- [ ] **Step 5: Commit** `feat(artifacts): remove a page's clips when they are no longer needed (#1312)`
+- [x] **Step 5: Commit** `feat(artifacts): remove a page's clips when they are no longer needed (#1312)`
 
 ---
 
@@ -529,6 +529,19 @@ Expected: all pass.
 - **A 404 is asked for again only when the page is next shown or its list changes.**
 - **A clip whose server copy is damaged is downloaded again every 15 s** while the tab lives; there is no backoff.
 - **In a second tab the line counts stored clips only:** it shows no bytes in flight and does not hear the downloading tab's failures.
+
+## Departures found while building Tasks 6-7
+
+- **`dropMedia` marks the row before it stops the downloads**, and a tab that gets a page's download reads the row first. In the other order the tab waiting for the Web Lock fetched the same clips again before it heard of the deletion.
+- **The seven days and the space rule take only pages that hold bytes,** so a page whose clips never arrived is not marked as deleted.
+- **The space check runs at the start of every download round,** under the page's lock, not only before the first.
+- **The sweep runs when the app starts,** before any page is on screen: opening the app straight on a page unused for 8 days finds its clips gone.
+- **A page closed or archived is forgotten in every tab** (`forgotten` on `aegis.media`), not only dropped, or a tab still downloading it would bring its row back.
+- **On a device that stores nothing, a cleanup changes nothing:** its clips go on coming into memory. Without this a Send left the not yet loaded clips waiting, with no button to get them.
+- **`Send as message` deletes no clips.** Only a Send accepted from the page's own queue does.
+- **A message written offline takes the room of clips,** as an answer does (`outboxAppend`); appends and discards of one draft now go one at a time.
+- **Beyond the listed interface:** `devicestore.js` has `mdMediaGet` and `mdMediaSweep`; `artifacts.js` has `forgetMedia`.
+- **`test_real_claude_publishes_a_clip`, like every live case here, needs a signed-in claude,** which `tests/conftest.py` hides: on the VPS it was run once with `CLAUDE_CONFIG_DIR` removed for the run.
 
 ## Left out on purpose
 

@@ -51,6 +51,7 @@ const models = new Map(); // page -> {opening, model, carded}
 let round = Promise.resolve(); // the flushQueues under way, or the last one
 let call = async () => {};
 let changed = () => {};
+let onAccepted = () => {};
 let moved = null; // the takeover of the older queue, once per page load
 let asked = false; // for storage the browser will not clear, once per page load
 const byHand = new Set(); // rows the person is sending as a message right now
@@ -73,10 +74,12 @@ const pageOf = (key, id) => `${key}\n${id}`;
 const uuid = () => crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 // `call(key, op, params)` reaches the session `key` names; `changed()` hears
-// that a queue on this device changed.
+// that a queue on this device changed; `accepted(key, id)` that the server took
+// a Send and this device owes it nothing more of that page.
 export function setupQueues(opts) {
   call = opts.call;
   changed = opts.changed ?? changed;
+  onAccepted = opts.accepted ?? onAccepted;
 }
 
 export function openQueue(key, id) {
@@ -784,6 +787,11 @@ async function open(key, id, claimRow) {
       }
       keepCopy({ ...draft.confirmed.files, revision: draft.revision, version: draft.version, state: draft.confirmed.state });
       status(accepted ? "Accepted" : "Saved r" + draft.revision);
+      if (accepted)
+        written.then(async () => {
+          // Another tab's row of the page, or an answer typed since, is still owed.
+          if (!draft.pending.length && !(await mdQueueFor(key, id)).length) onAccepted(key, id);
+        });
       if (heldBack) {
         heldBack = false;
         tabs?.postMessage(pageOf(key, id));
