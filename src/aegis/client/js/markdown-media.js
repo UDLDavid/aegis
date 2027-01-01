@@ -1,0 +1,343 @@
+// One Markdown page's clips on this device: downloads them, hands each to the
+// page's frame as a Blob, removes them. No DOM: markdown-card.js draws the line
+// and talks to the frame; devicestore.js keeps the clips.
+//
+// A page has one Media per tab, shared by its card, viewer and pane, and it
+// goes on downloading whatever screen the tab shows. Clips are told apart by
+// their fingerprint, not their name: two names with the same content are one
+// download, whose address may end in the other name, and each is handed over
+// with the type its own listing gives. A clip counts only if it arrives whole
+// and matches its fingerprint. One tab downloads a page at a time, the holder
+// of the Web Lock aegis.media.<page>, and tells the others over the channel
+// aegis.media what it stored. Deleted clips are not downloaded again until the
+// person asks. On a device that will not store them, only the clips the frame
+// asks for are downloaded, and are held in memory.
+
+import {
+  mdClipGet, mdClipPut, mdClipsFor, mdMediaAgain, mdMediaDrop, mdMediaOpen,
+} from "./devicestore.js";
+
+const LANES = 3;
+// The one shape /files and /via serve: a linked server's list is not trusted to
+// name any other address on this origin.
+const SENT = /^\/files\/[A-Za-z0-9_-]+\/[^/?#]+$/;
+const medias = new Map(); // page -> Media
+let base = () => ""; // key -> "" or /via/<server>
+const tabs = globalThis.BroadcastChannel ? new BroadcastChannel("aegis.media") : null;
+if (tabs) tabs.onmessage = ({ data }) => medias.get(data?.page)?.heard(data);
+
+export function setupMedia(opts) {
+  base = opts.base ?? base;
+}
+
+const pageOf = (key, id) => `${key}\n${id}`;
+
+// `assets` is the page's list as markdown.read gave it: empty when the page has
+// no files, and absent when this device does not know, which removes nothing.
+// `after` is awaited before anything is stored.
+export function openMedia(key, id, title, assets, after) {
+  const page = pageOf(key, id);
+  let media = medias.get(page);
+  if (!assets?.length) {
+    if (assets) {
+      media?.stop();
+      medias.delete(page);
+      mdMediaDrop(key, id, null);
+    }
+    return null;
+  }
+  if (!media) medias.set(page, (media = new Media(key, id)));
+  media.open(title, assets, after);
+  return media;
+}
+
+async function sha256(blob) {
+  const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+class Media {
+  synced = false; // what the device holds is known
+  why = ""; // why the clips in `gone` were deleted
+  #files = []; // one per fingerprint, in the page's order
+  #names = new Map(); // name -> its listing
+  #held = new Set(); // fingerprints stored on the device
+  #memory = new Map(); // fingerprint -> Blob, on a device that stores nothing
+  #gone = new Set(); // deleted, until the person asks for them
+  #lost = new Set(); // the server answered 404
+  #failed = new Set(); // did not arrive whole: tried again when opened again
+  #broken = new Set(); // names this device cannot play
+  #partial = new Map(); // fingerprint -> {bytes, stop} while it downloads
+  #waiters = new Map(); // fingerprint -> [resolve] of the takes under way
+  #urgent = []; // asked for: downloaded first
+  #keeps = true; // false once the device refused to store
+  #listeners = new Set();
+  #ready = Promise.resolve(); // the sync under way, or the last one
+  #pumping = null;
+
+  constructor(key, id) {
+    this.key = key;
+    this.id = id;
+    this.page = pageOf(key, id);
+  }
+
+  // The page was shown: take its list, which also counts as using it.
+  open(title, assets, after) {
+    this.title = title;
+    this.#names = new Map(assets.map((asset) => [asset.name, asset]));
+    this.#files = [...new Map(assets.map((asset) => [asset.sha256, asset])).values()];
+    for (const sha of [...this.#waiters.keys()])
+      if (!this.#files.some((file) => file.sha256 === sha)) this.#give(sha, null);
+    this.#failed.clear();
+    this.#lost.clear();
+    this.#refresh(after);
+  }
+
+  // Read the device again, then see that what is missing is fetched.
+  #refresh(after) {
+    this.#ready = this.#ready
+      .then(() => after)
+      .then(() => this.#sync())
+      .catch((error) => console.warn("aegis: media", error));
+    this.#ready.then(() => this.#pump());
+  }
+
+  get status() {
+    const out = { state: "ready", done: 0, total: this.#files.length, bytes: 0, of: 0, held: 0, failed: [...this.#broken] };
+    let left = 0, lost = 0, failed = 0;
+    for (const { sha256: sha, size, url } of this.#files) {
+      out.of += size;
+      if (this.#held.has(sha) || this.#memory.has(sha)) {
+        out.done++;
+        out.bytes += size;
+        if (this.#held.has(sha)) out.held += size;
+        continue;
+      }
+      out.bytes += this.#partial.get(sha)?.bytes ?? 0;
+      if (this.#gone.has(sha)) continue;
+      if (this.#lost.has(sha) || !url) lost++;
+      else {
+        left++;
+        if (this.#failed.has(sha)) failed++;
+      }
+    }
+    if (!this.#keeps) out.state = "unkept";
+    else if (left) out.state = failed === left ? "waiting" : "loading";
+    else if (this.#gone.size) out.state = "deleted";
+    else if (lost) out.state = "missing";
+    return out;
+  }
+
+  // The clip the page calls `name`, moved to the front of the queue. Resolves
+  // when it is here, which for a deleted one is after the person asks; null for
+  // a name the page does not list or a clip the server no longer has.
+  take(name) {
+    const asset = this.#names.get(name);
+    if (!asset) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const give = (blob) =>
+        resolve(blob && (blob.type === asset.type ? blob : blob.slice(0, blob.size, asset.type)));
+      const sha = asset.sha256;
+      this.#waiters.set(sha, [...(this.#waiters.get(sha) ?? []), give]);
+      this.#ready.then(() => this.#serve(sha));
+    });
+  }
+
+  // The frame could not play what it was given.
+  broken(name) {
+    if (!this.#names.has(name) || this.#broken.has(name)) return;
+    this.#broken.add(name);
+    this.#changed();
+  }
+
+  listen(fn) {
+    this.#listeners.add(fn);
+    return () => this.#listeners.delete(fn);
+  }
+
+  // The person asks for the deleted clips again.
+  async again() {
+    await mdMediaAgain(this.key, this.id);
+    this.#gone.clear();
+    this.#failed.clear();
+    this.why = "";
+    this.#tell({ again: true });
+    this.#changed();
+    this.#pump();
+  }
+
+  // The person deletes the page's clips from this device.
+  async remove() {
+    this.#forget("person");
+    await mdMediaDrop(this.key, this.id, "person");
+    this.#tell({ dropped: true });
+  }
+
+  stop() {
+    for (const { stop } of this.#partial.values()) stop.abort();
+    for (const sha of [...this.#waiters.keys()]) this.#give(sha, null);
+    this.#files = [];
+  }
+
+  // Another tab stored a clip, wants one, or changed what is deleted.
+  heard({ stored, want, again, dropped }) {
+    if (stored) {
+      this.#held.add(stored);
+      this.#serve(stored);
+      this.#changed();
+    } else if (want) this.#urgent.push(want);
+    else if (again || dropped) {
+      if (dropped) this.#memory.clear();
+      this.#refresh();
+    }
+  }
+
+  #forget(why) {
+    this.why = why;
+    this.#gone = new Set(this.#files.map((file) => file.sha256));
+    this.#held.clear();
+    this.#memory.clear();
+    for (const { stop } of this.#partial.values()) stop.abort();
+    this.#changed();
+  }
+
+  #changed() {
+    for (const fn of this.#listeners) fn();
+  }
+
+  #tell(message) {
+    tabs?.postMessage({ page: this.page, ...message });
+  }
+
+  // What the device holds and what was deleted from it.
+  async #sync() {
+    const want = this.#files.map((file) => file.sha256);
+    const row = await mdMediaOpen(this.key, this.id, { title: this.title, want });
+    if (!row) this.#keeps = false;
+    else {
+      this.#gone = new Set(row.gone);
+      this.why = row.why;
+    }
+    await this.#list();
+    for (const sha of this.#gone) this.#partial.get(sha)?.stop.abort();
+    this.synced = true;
+    this.#changed();
+  }
+
+  async #list() {
+    this.#held = new Set((await mdClipsFor(this.key, this.id)).map((clip) => clip.sha256));
+    for (const sha of [...this.#waiters.keys()]) if (this.#held.has(sha)) this.#serve(sha);
+  }
+
+  #give(sha, blob) {
+    const waiting = this.#waiters.get(sha);
+    this.#waiters.delete(sha);
+    for (const give of waiting ?? []) give(blob);
+  }
+
+  // Answer the takes of `sha` with what is here, or see that it is fetched.
+  async #serve(sha) {
+    if (!this.#waiters.has(sha)) return;
+    if (this.#memory.has(sha)) return this.#give(sha, this.#memory.get(sha));
+    if (this.#held.has(sha)) {
+      const clip = await mdClipGet(this.key, this.id, sha);
+      if (clip) return this.#give(sha, clip.blob);
+      this.#held.delete(sha); // another tab deleted it
+    }
+    const file = this.#files.find((f) => f.sha256 === sha);
+    if (!file?.url || this.#lost.has(sha)) return this.#give(sha, null);
+    if (this.#gone.has(sha)) return;
+    this.#urgent.push(sha);
+    this.#tell({ want: sha });
+    this.#pump();
+  }
+
+  #needs({ sha256: sha, url }) {
+    return Boolean(url) && !this.#held.has(sha) && !this.#memory.has(sha) && !this.#gone.has(sha) &&
+      !this.#lost.has(sha) && !this.#failed.has(sha) && !this.#partial.has(sha) &&
+      (this.#keeps || this.#waiters.has(sha));
+  }
+
+  #next() {
+    while (this.#urgent.length) {
+      const sha = this.#urgent.shift();
+      const file = this.#files.find((f) => f.sha256 === sha);
+      if (file && this.#needs(file)) return file;
+    }
+    return this.#files.find((file) => this.#needs(file));
+  }
+
+  #pump() {
+    if (this.#pumping || !this.#files.some((file) => this.#needs(file))) return;
+    const lanes = async () => {
+      for (let file; (file = this.#next()); ) await this.#fetch(file);
+    };
+    const run = async () => {
+      if (this.#keeps) await this.#list(); // the tab before this one stored some
+      this.#changed();
+      await Promise.all(Array.from({ length: LANES }, lanes));
+    };
+    const alone = this.#keeps && navigator.locks;
+    this.#pumping = (alone ? navigator.locks.request("aegis.media." + this.page, run) : run())
+      .then(
+        () => {
+          this.#pumping = null;
+          this.#changed();
+          this.#pump(); // asked for while the last lane was ending
+        },
+        (error) => {
+          this.#pumping = null;
+          console.warn("aegis: media", error);
+        },
+      );
+  }
+
+  async #fetch(file) {
+    const { sha256: sha, name, size, type, url } = file;
+    const part = { bytes: 0, stop: new AbortController() };
+    this.#partial.set(sha, part);
+    try {
+      if (!SENT.test(url)) throw new Error("not a sent file: " + url);
+      // no-store: the browser would keep a second copy of its own.
+      const reply = await fetch(base(this.key) + url, { cache: "no-store", signal: part.stop.signal });
+      if (reply.status === 404) {
+        this.#lost.add(sha);
+        this.#give(sha, null);
+        return;
+      }
+      if (!reply.ok) throw new Error(`${reply.status} for ${name}`);
+      const chunks = [];
+      const reader = reply.body.getReader();
+      for (let read; !(read = await reader.read()).done; ) {
+        chunks.push(read.value);
+        part.bytes += read.value.length;
+        if (part.bytes > size) throw new Error(`${name} is larger than listed`);
+        this.#changed();
+      }
+      const blob = new Blob(chunks, { type });
+      if (blob.size !== size || (await sha256(blob)) !== sha) throw new Error(`${name} did not arrive whole`);
+      await this.#store(file, blob);
+    } catch {
+      if (!part.stop.signal.aborted) this.#failed.add(sha);
+    } finally {
+      this.#partial.delete(sha);
+      this.#changed();
+    }
+  }
+
+  async #store({ sha256: sha, name, size }, blob) {
+    if (this.#keeps) {
+      const answer = await mdClipPut(this.key, this.id, { sha256: sha, name, size, blob });
+      if (answer === "unwanted") return;
+      if (answer === "kept") {
+        this.#held.add(sha);
+        this.#tell({ stored: sha });
+        return this.#give(sha, blob);
+      }
+      this.#keeps = false;
+    }
+    if (!this.#waiters.has(sha)) return;
+    this.#memory.set(sha, blob);
+    this.#give(sha, blob);
+  }
+}

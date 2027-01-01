@@ -290,7 +290,7 @@ def test_a_full_device_answers_refused(server, page):
 - The frame element of `interactive()` (`artifact-runtime.js`) gains `allow="fullscreen"`, set before `srcdoc`. `sandbox` stays `allow-scripts`, with no `allow-same-origin`.
 - Frame protocol: frame to host `{capability, action: "asset", name}` and `{capability, action: "asset-error", name}`; host to frame `{action: "asset", name, blob}`, with `blob` null when there is none.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `media(pg, srv, clips: dict[str, bytes], md=None)` creates and publishes a page with one `VIDEO` per clip. `plays(pg, name)` runs in the frame: it mutes and plays the element, waits until `currentTime > 0`, seeks to 0.5 and waits for `seeked`.
 
@@ -334,9 +334,9 @@ def test_a_linked_servers_clips_come_through_it(linked, browser):
     # A page on beta seen from alpha: its requests start with /via/beta/files/.
 ```
 
-- [ ] **Step 2: Run them and see them fail.** Run: `uv run pytest -q tests/test_artifact_media_browser.py -k "clip or frame"`
+- [x] **Step 2: Run them and see them fail.** Run: `uv run pytest -q tests/test_artifact_media_browser.py -k "clip or frame"`
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 - **Policy:** `img-src data: blob:; media-src blob:`.
 - **Full screen:** `frame.allow = "fullscreen"` in `interactive()`, before `srcdoc` is set (the permission is read when the frame loads). The native controls of `<video controls>` then show their full-screen button; the page writes nothing for it. Redrawing the media line must not move or rebuild the frame, which would end full screen.
@@ -359,9 +359,9 @@ def test_a_linked_servers_clips_come_through_it(linked, browser):
 
 Reasons: ` after your Send`, ` after 7 days without opening it`, ` to make room`, and nothing for the person's own.
 
-- [ ] **Step 4: Run them and see them pass**, with `tests/test_artifact_bridge_browser.py`, `tests/test_markdown_conflicts_browser.py` and `tests/test_markdown_layout_browser.py`.
+- [x] **Step 4: Run them and see them pass**, with `tests/test_artifact_bridge_browser.py`, `tests/test_markdown_conflicts_browser.py` and `tests/test_markdown_layout_browser.py`.
 
-- [ ] **Step 5: Commit** `feat(artifacts): play a page's clips from the device (#1312)`
+- [x] **Step 5: Commit** `feat(artifacts): play a page's clips from the device (#1312)`
 
 ---
 

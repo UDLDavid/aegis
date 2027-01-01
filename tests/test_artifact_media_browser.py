@@ -1,12 +1,33 @@
 """The clips of a Markdown page on this device: stored, downloaded and played
 in the page with or without a connection (#1312, part 2)."""
 
-import pytest
+import json
+import re
+from pathlib import Path
 
-from .test_artifact_offline_open_browser import ROW, STORE, bare, home
-from .test_browser import browser, page, server  # noqa: F401
+import pytest
+from playwright.sync_api import expect
+
+from .test_artifact_assets import VIDEO, clip
+from .test_artifact_autosave_browser import tool, until
+from .test_artifact_bridge_browser import FORM, PROGRAM, STYLE, form
+from .test_artifact_offline_open_browser import (
+    NO_STORE,
+    ROW,
+    STORE,
+    bare,
+    home,
+    last_answer,
+)
+from .test_browser import browser, linked, page, server, spawn  # noqa: F401
 
 pytestmark = [pytest.mark.browser, pytest.mark.slow]
+
+MB = 1024 * 1024
+LINE = ".markdown-media"
+STATUS = ".markdown-stage .canvas-controls [role=status]"
+ON_DEVICE = "Media on this device · "
+CLIP_CSS = "video{display:block;width:160px;height:120px}"
 
 # The database as part 1 built it (#1312), with a row in every store.
 V3_DB = """() => new Promise((resolve, reject) => {
@@ -230,3 +251,309 @@ def test_a_full_device_answers_refused(server, page):  # noqa: F811
         % ROW,
     )
     assert got == {"put": "refused", "clips": [], "answer": True}
+
+
+def videos(*names: str) -> str:
+    return "# Clips\n\n" + "\n\n".join(VIDEO.format(n) for n in names) + "\n"
+
+
+def big(*names: str) -> dict[str, bytes]:
+    """Clips of a megabyte each, all different."""
+    return {name: clip(n, MB) for n, name in enumerate(names, 1)}
+
+
+def media(pg, srv, clips: dict[str, bytes], md=None, css="", js="") -> str:
+    """Publish a page with `clips` in its assets folder, one video each unless
+    `md` says otherwise, and show it."""
+    pg.goto(srv.url)
+    pg.wait_for_selector("#a2[data-view=fleet]")
+    spawn(pg)
+    draft = json.loads(
+        tool(pg, "create", 1, title="Report", format="markdown").split("mcp ok: ")[1]
+    )
+    for name, data in clips.items():
+        (Path(draft["assets"]) / name).write_bytes(data)
+    text = dict(md=videos(*clips) if md is None else md, css=css, js=js)
+    for key, value in text.items():
+        Path(draft["paths"][key]).write_text(value)
+    tool(pg, "send", 2, id=draft["id"], revision=0)
+    expect(pg.locator(STATUS)).to_contain_text("Saved r1", timeout=10_000)
+    return draft["id"]
+
+
+def frame(pg):
+    return pg.frame_locator(".markdown-run iframe")
+
+
+def video(pg, name: str):
+    return frame(pg).locator(f'video[data-asset="{name}"]').first
+
+
+# Play, wait for the picture to move, then seek.
+PLAYS = """async v => {
+  v.muted = true;
+  await v.play();
+  while (v.currentTime === 0 && !v.ended) await new Promise((r) => setTimeout(r, 20));
+  v.pause();
+  const seeked = new Promise((r) => v.addEventListener('seeked', r, { once: true }));
+  v.currentTime = 0.5;
+  await seeked;
+  return v.src.slice(0, 5);
+}"""
+
+
+def plays(pg, name: str) -> None:
+    element = video(pg, name)
+    element.scroll_into_view_if_needed()
+    expect(element).to_have_attribute("data-asset-state", "ready", timeout=10_000)
+    assert element.evaluate(PLAYS) == "blob:"
+
+
+def kept(pg) -> int:
+    """The bytes of clips this device stores."""
+    return pg.evaluate(
+        "async () => (await (await %s).mdMediaAll()).reduce((n, r) => n + r.bytes, 0)"
+        % STORE
+    )
+
+
+def requested(pg) -> list[str]:
+    """The sent files asked for from here on."""
+    out: list[str] = []
+    pg.on("request", lambda r: "/files/" in r.url and out.append(r.url))
+    return out
+
+
+def test_clips_download_by_themselves_and_play(server, page):  # noqa: F811
+    clips = big("a.mp4", "vídeo 1 #2 50%.mp4", "c.mp4")
+    asked = requested(page)
+    media(page, server, clips)
+    line = page.locator(LINE)
+    expect(line).to_contain_text(ON_DEVICE + "3.0 MB", timeout=10_000)
+    expect(line).to_have_attribute("role", "status")
+    for name in clips:
+        plays(page, name)
+    assert kept(page) == sum(map(len, clips.values()))
+    # The viewer shows the same page from the same device: nothing comes again.
+    page.locator(".acard .view").click()
+    expect(page.locator("#viewer " + LINE)).to_contain_text(ON_DEVICE)
+    plays(page, "a.mp4")
+    assert len(asked) == 3
+    assert not page.errors
+
+
+def test_a_page_without_files_says_nothing_about_media(server, page):  # noqa: F811
+    media(page, server, {}, md="# Report")
+    expect(frame(page).locator("h1")).to_have_text("Report")
+    expect(page.locator(LINE)).to_have_count(0)
+
+
+def test_a_clip_plays_before_the_rest_arrive(server, page):  # noqa: F811
+    held = []
+    page.route(
+        re.compile(r".*/files/.*/[bc]\.mp4"), lambda route: held.append(route)
+    )
+    media(page, server, big("a.mp4", "b.mp4", "c.mp4"))
+    expect(page.locator(LINE)).to_contain_text(
+        "Media: 1 of 3 · 1.0 of 3.0 MB", timeout=10_000
+    )
+    plays(page, "a.mp4")
+    expect(video(page, "b.mp4")).to_have_attribute("data-asset-state", "waiting")
+    for route in held:
+        route.continue_()
+    plays(page, "b.mp4")
+
+
+def test_a_damaged_clip_is_not_kept(server, page):  # noqa: F811
+    damage = ["short"]
+
+    def answer(route):
+        response = route.fetch()
+        body = response.body()
+        if damage[0] == "short":
+            body = body[:-1]
+        elif damage[0] == "changed":
+            body = body[:-1] + bytes([body[-1] ^ 1])
+        route.fulfill(response=response, body=body)
+
+    page.route("**/files/**", answer)
+    media(page, server, big("a.mp4"))
+    line = page.locator(LINE)
+    for how in ("short", "changed"):
+        damage[0] = how
+        page.reload()
+        expect(line).to_contain_text("goes on when the connection is back")
+        assert kept(page) == 0
+        expect(video(page, "a.mp4")).to_have_attribute("data-asset-state", "waiting")
+    damage[0] = ""
+    page.reload()
+    expect(line).to_contain_text(ON_DEVICE + "1.0 MB", timeout=10_000)
+    plays(page, "a.mp4")
+
+
+def test_a_clip_that_cannot_be_decoded_is_named(server, page):  # noqa: F811
+    clips = {"bad.mp4": bytes(1000), "good.mp4": clip(1)}
+    md = FORM + "\n\n" + videos(*clips)
+    aid = media(page, server, clips, md=md, css=STYLE, js=PROGRAM)
+    expect(page.locator(LINE)).to_contain_text(
+        "bad.mp4 cannot be played on this device", timeout=10_000
+    )
+    plays(page, "good.mp4")
+    form(page).fill("7")
+    expect(frame(page).locator("output")).to_have_text("7")
+    expect(page.locator(STATUS)).to_have_text("Saved r1")
+    assert last_answer(server, aid) == {"qty": 7}
+
+
+def test_only_clips_near_the_screen_are_loaded(server, page):  # noqa: F811
+    clips = {f"c{n:02}.mp4": clip(n) for n in range(60)}
+    media(page, server, clips, css=CLIP_CSS)
+    expect(page.locator(LINE)).to_contain_text(ON_DEVICE, timeout=30_000)
+    plays(page, "c00.mp4")
+    loaded = frame(page).locator("video[src]")
+    assert 0 < loaded.count() < 15
+    frame(page).locator("body").evaluate("b => scrollTo(0, b.scrollHeight)")
+    plays(page, "c59.mp4")
+
+
+def test_an_element_added_by_the_script_gets_its_clip(server, page):  # noqa: F811
+    js = """document.querySelector("button").onclick = () => {
+      const v = document.createElement("video");
+      v.dataset.asset = "b.mp4";
+      document.body.append(v);
+    };"""
+    md = videos("a.mp4") + "\n<button>Add</button>\n"
+    media(page, server, {"a.mp4": clip(1), "b.mp4": clip(2)}, md=md, js=js)
+    expect(page.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    frame(page).get_by_role("button", name="Add").click()
+    plays(page, "b.mp4")
+
+
+def test_the_frame_still_has_no_network(server, page):  # noqa: F811
+    asked = requested(page)
+    media(page, server, {"a.mp4": clip(1)})
+    plays(page, "a.mp4")
+    (url,) = asked
+    assert page.evaluate("async u => (await fetch(u)).status", url) == 200
+    got = (
+        frame(page)
+        .locator("body")
+        .evaluate(
+            """async (body, url) => {
+          const tried = (tag) => new Promise((resolve) => {
+            const el = document.createElement(tag);
+            el.onerror = () => resolve('blocked');
+            el.onload = el.onloadeddata = () => resolve('loaded');
+            el.src = url;
+            body.append(el);
+          });
+          const fetched = await fetch(url).then(() => 'loaded', () => 'blocked');
+          return [fetched, await tried('img'), await tried('video')];
+        }""",
+            url,
+        )
+    )
+    assert got == ["blocked", "blocked", "blocked"]
+    policy = (
+        frame(page)
+        .locator('meta[http-equiv="Content-Security-Policy"]')
+        .get_attribute("content")
+    )
+    assert re.fullmatch(
+        r"default-src 'none'; script-src 'nonce-[-\w]+'; style-src 'unsafe-inline'; "
+        r"img-src data: blob:; media-src blob:; base-uri 'none'",
+        policy,
+    )
+
+
+def test_a_clip_plays_full_screen(server, page):  # noqa: F811
+    held = []
+    page.route(re.compile(r".*/files/.*/b\.mp4"), lambda route: held.append(route))
+    js = """document.querySelector("button").onclick = async () => {
+      const v = document.querySelector("video");
+      await v.requestFullscreen();
+      document.body.dataset.full = document.fullscreenElement === v ? "yes" : "no";
+    };"""
+    md = "<button>Full</button>\n\n" + videos("a.mp4", "b.mp4")
+    media(page, server, big("a.mp4", "b.mp4"), md=md, js=js, css=CLIP_CSS)
+    line = page.locator(LINE)
+    expect(video(page, "a.mp4")).to_have_attribute(
+        "data-asset-state", "ready", timeout=10_000
+    )
+    frame(page).get_by_role("button", name="Full").click()
+    body = frame(page).locator("body")
+    expect(body).to_have_attribute("data-full", "yes")
+    assert video(page, "a.mp4").evaluate(PLAYS) == "blob:"
+    # The media line is redrawn under a clip that is full screen.
+    for route in held:
+        route.continue_()
+    expect(line).to_contain_text(ON_DEVICE, timeout=10_000)
+    got = body.evaluate(
+        """async () => {
+      const still = document.fullscreenElement?.dataset.asset;
+      await document.exitFullscreen();
+      return { still, left: document.fullscreenElement === null, origin: self.origin };
+    }"""
+    )
+    assert got == {"still": "a.mp4", "left": True, "origin": "null"}
+    iframe = page.locator(".markdown-run iframe")
+    expect(iframe).to_have_attribute("sandbox", "allow-scripts")
+    expect(iframe).to_have_attribute("allow", "fullscreen")
+
+
+def test_deleted_clips_wait_for_the_person_to_ask(server, page):  # noqa: F811
+    media(page, server, big("a.mp4"))
+    line = page.locator(LINE)
+    plays(page, "a.mp4")
+    line.get_by_role("button", name="Delete from this device").click()
+    gone = "Media deleted from this device · 1.0 MB to download"
+    expect(line).to_contain_text(gone)
+    assert kept(page) == 0
+    asked = requested(page)
+    page.reload()
+    expect(line).to_contain_text(gone)
+    expect(video(page, "a.mp4")).to_have_attribute("data-asset-state", "waiting")
+    assert not asked
+    line.get_by_role("button", name="Download again").click()
+    plays(page, "a.mp4")
+    expect(line).to_contain_text(ON_DEVICE + "1.0 MB")
+    assert len(asked) == 1
+
+
+def test_a_device_that_cannot_store_plays_while_connected(server, browser):  # noqa: F811
+    context = browser.new_context()
+    context.add_init_script(NO_STORE)
+    pg = context.new_page()
+    media(pg, server, big("a.mp4"))
+    expect(pg.locator(LINE)).to_contain_text(
+        "This device cannot keep the media. It plays while you are connected.",
+        timeout=10_000,
+    )
+    plays(pg, "a.mp4")
+    context.close()
+
+
+def test_a_clip_the_server_no_longer_has_is_said(server, page):  # noqa: F811
+    page.route("**/files/**", lambda route: route.fulfill(status=404, body="gone"))
+    media(page, server, big("a.mp4"))
+    line = page.locator(LINE)
+    expect(line).to_contain_text(
+        "The server no longer has this page's media. Ask the agent to publish it again."
+    )
+    expect(line.get_by_role("button")).to_have_count(0)
+    expect(video(page, "a.mp4")).to_have_attribute("data-asset-state", "missing")
+
+
+def test_a_linked_servers_clips_come_through_it(linked, browser):  # noqa: F811
+    context = browser.new_context()
+    pg = context.new_page()
+    media(pg, linked.beta, {"a b.mp4": clip(1)})
+    lid = pg.url.split("#s=")[1]
+    pg.goto(linked.alpha.url)
+    asked = requested(pg)
+    pg.click(f"#tablist .tab[data-id='beta/{lid}']")
+    expect(pg.locator(LINE)).to_contain_text(ON_DEVICE, timeout=15_000)
+    plays(pg, "a b.mp4")
+    origin = linked.alpha.url.split("?")[0].split("#")[0].rstrip("/")
+    assert asked and all(u.startswith(origin + "/via/beta/files/") for u in asked)
+    context.close()

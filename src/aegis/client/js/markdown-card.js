@@ -2,7 +2,45 @@ import { themeVars, unsentAnswers } from "./artifacts.js";
 import { artifactEditor } from "./artifact-editor.js";
 import { interactive } from "./artifact-runtime.js";
 import { livePreview } from "./artifact-preview.js";
+import { openMedia } from "./markdown-media.js";
 import { closeQueue, openQueue } from "./markdown-queue.js";
+
+const REASONS = { sent: " after your Send", age: " after 7 days without opening it", space: " to make room" };
+const mb = (bytes) => (bytes < 10 * 1048576 ? (bytes / 1048576).toFixed(1) : String(Math.round(bytes / 1048576)));
+
+// The line that says how the page's clips stand on this device and how much
+// room they take. Only its text and buttons change, so nothing around it moves.
+function mediaLine() {
+  const line = document.createElement("div");
+  line.className = "markdown-media";
+  line.setAttribute("role", "status");
+  line.hidden = true;
+  const said = document.createElement("span");
+  let media;
+  const remove = button("Delete from this device", () => media.remove());
+  const again = button("Download again", () => media.again());
+  line.append(said, again, remove);
+  function draw(from) {
+    media = from;
+    const { state, done, total, bytes, of, held, failed } = media.status;
+    const progress = `Media: ${done} of ${total} · ${mb(bytes)} of ${mb(of)} MB`;
+    const here = held ? ` · ${mb(held)} MB on this device` : "";
+    let text = {
+      loading: progress,
+      waiting: progress + " · goes on when the connection is back",
+      ready: `Media on this device · ${mb(of)} MB`,
+      deleted: `Media deleted from this device${REASONS[media.why] ?? ""} · ${mb(of - held)} MB to download${here}`,
+      missing: "The server no longer has this page's media. Ask the agent to publish it again." + here,
+      unkept: "This device cannot keep the media. It plays while you are connected." + here,
+    }[state];
+    if (failed.length) text += ` · ${failed.join(", ")} cannot be played on this device`;
+    if (said.textContent !== text) said.textContent = text;
+    again.hidden = state !== "deleted";
+    remove.hidden = !held && state !== "loading" && state !== "waiting";
+    line.hidden = !media.synced;
+  }
+  return { line, draw };
+}
 
 function button(label, fn) {
   const b = document.createElement("button");
@@ -95,6 +133,11 @@ export async function mountMarkdown(stage, key, id, upload) {
       status.textContent = "State changed during capture. Try again.";
       return;
     }
+    if (message.action === "asset") {
+      asked.add(message.name);
+      give(message.name);
+    }
+    if (message.action === "asset-error") media?.broken(message.name);
     if (message.action === "shortcut" && document.activeElement === frame) send();
     if (message.action === "captured") {
       const fn = captures.get(message.request);
@@ -110,9 +153,43 @@ export async function mountMarkdown(stage, key, id, upload) {
   const {signal} = listeners;
   window.addEventListener("message", receive, {signal});
   model.retire = () => listeners.abort();
+  // The page's clips: one Media per page and tab, whatever mounts it.
+  let media = null, listed, drawing = 0, stopListening;
+  const clips = mediaLine();
+  const asked = new Set(); // names this frame asked for
+  signal.addEventListener("abort", () => {
+    stopListening?.();
+    clearTimeout(drawing);
+  });
+  function redraw() {
+    // At most four times a second while clips arrive.
+    drawing ||= setTimeout(() => {
+      drawing = 0;
+      if (media) clips.draw(media);
+    }, 250);
+  }
+  function give(name) {
+    const to = frame;
+    (media?.take(name) ?? Promise.resolve(null)).then(blob => {
+      if (to === frame) to?.contentWindow?.postMessage({action:"asset", name, blob}, "*");
+    });
+  }
+  function attach() {
+    const list = JSON.stringify(model.assets); // every read makes a new array
+    if (signal.aborted || list === listed) return;
+    listed = list;
+    stopListening?.();
+    media = openMedia(key, id, model.title, model.assets, model.kept);
+    if (!media) return clips.line.remove();
+    controls.after(clips.line);
+    stopListening = media.listen(redraw);
+    redraw();
+    for (const name of asked) give(name);
+  }
   model.notify = value => frame?.contentWindow?.postMessage({action:"saved",value}, "*");
   function launch() {
     if (mode !== "Interactive" || frame || draft.pending.some(x => x.files)) return;
+    asked.clear();
     frame = interactive(draft.files, {state:draft.state,theme:themeVars()});
     run.append(frame);
   }
@@ -182,6 +259,7 @@ export async function mountMarkdown(stage, key, id, upload) {
   }
   stage.addEventListener("markdown-published", published, {signal});
   model.update = () => {
+    attach();
     submit.disabled = Boolean(model.uploading || model.conflict || model.invalid || model.error);
     picker.disabled = Boolean(model.uploading || model.attachment);
     status.textContent = model.attachment ? "Attached: "+model.attachmentName : model.status;

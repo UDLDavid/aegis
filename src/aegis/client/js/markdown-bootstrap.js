@@ -25,6 +25,69 @@ export function bootstrap(initial) {
       post({action:"captured", capability, request:event.data.request, value:latest}, "*");
   });
   publish("ready");
+  // Clips: each video, audio or img with data-asset asks the host for its file
+  // when it comes near the screen, and gets a Blob. data-asset-state says how
+  // it stands: waiting, ready or missing. The style goes before the page's own.
+  const placeholder = document.createElement("style");
+  placeholder.textContent = "[data-asset-state=waiting],[data-asset-state=missing]{outline:1px dashed;min-height:48px}";
+  document.head.append(placeholder);
+  const media = "video[data-asset],audio[data-asset],img[data-asset]";
+  const addresses = new Map(); // name -> blob: address
+  const asking = new Map(); // name -> elements waiting for it
+  const seen = new WeakSet();
+  const show = (element, address) => {
+    element.src = address;
+    element.setAttribute("data-asset-state", "ready");
+  };
+  const near = new IntersectionObserver(entries => {
+    for (const {isIntersecting, target} of entries) {
+      if (!isIntersecting) continue;
+      near.unobserve(target);
+      const name = target.getAttribute("data-asset");
+      if (addresses.has(name)) show(target, addresses.get(name));
+      else if (asking.has(name)) asking.get(name).push(target);
+      else {
+        asking.set(name, [target]);
+        post({capability, action:"asset", name}, "*");
+      }
+    }
+  // The root is named: with the implicit one a sandboxed frame gets no margin.
+  }, {root:document, rootMargin:"200% 0px"});
+  const watch = element => {
+    if (seen.has(element)) return;
+    seen.add(element);
+    element.setAttribute("data-asset-state", "waiting");
+    near.observe(element);
+  };
+  new MutationObserver(changes => {
+    for (const {target, addedNodes, type} of changes) {
+      if (type === "attributes") {
+        if (target.matches(media)) watch(target);
+        continue;
+      }
+      for (const node of addedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (node.matches(media)) watch(node);
+        node.querySelectorAll(media).forEach(watch);
+      }
+    }
+  }).observe(document, {childList:true, subtree:true, attributes:true, attributeFilter:["data-asset"]});
+  window.addEventListener("error", ({target}) => {
+    const name = target?.getAttribute?.("data-asset");
+    if (name && addresses.get(name) === target.src) post({capability, action:"asset-error", name}, "*");
+  }, true);
+  window.addEventListener("message", event => {
+    if (event.source !== parent || event.data?.action !== "asset") return;
+    const {name, blob} = event.data;
+    const waiting = asking.get(name) ?? [];
+    if (!blob) {
+      for (const element of waiting) element.setAttribute("data-asset-state", "missing");
+      return;
+    }
+    asking.delete(name);
+    if (!addresses.has(name)) addresses.set(name, URL.createObjectURL(blob));
+    for (const element of waiting) show(element, addresses.get(name));
+  });
   window.aegis = Object.freeze({
     ready(fn) { fn({state:structuredClone(latest), theme:initial.theme}); },
     state(value) {

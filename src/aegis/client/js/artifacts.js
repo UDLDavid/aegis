@@ -28,6 +28,7 @@ import { pageStateAll, pageStateDrop, pageStatePut } from "./devicestore.js";
 import {
   PARKED, UNREACHED, flushQueues, sending, setupQueues, unsentFor,
 } from "./markdown-queue.js";
+import { setupMedia } from "./markdown-media.js";
 import { unsentPanel } from "./markdown-unsent.js";
 import { cancelAsk, choose } from "./dialog.js";
 import { markNeedsNet } from "./net.js";
@@ -137,6 +138,7 @@ export function setup(opts) {
   go = opts.go ?? go;
   waitOnline = opts.waitOnline ?? waitOnline;
   local = opts.local ?? local;
+  setupMedia({ base: opts.via });
   call = opts.call; // (op, params, key) -> Promise; key names the session
   setupQueues({ call: queueCall, changed: redrawUnsent });
   entryOf = opts.entry;

@@ -302,6 +302,8 @@ export async function mdClipPut(key, id, { sha256, name, size, blob }) {
   return done ? answer : "refused";
 }
 
+export const mdClipGet = (key, id, sha256) =>
+  run("mdclips", "readonly", (os) => os.get(pageKey(pageKey(key, id), sha256)));
 export const mdClipsFor = async (key, id) =>
   (await run("mdclips", "readonly", (os) => os.index("page").getAll(pageKey(key, id)))) || [];
 
