@@ -4,19 +4,39 @@ Este fork (`UDLDavid/aegis`) lleva los cambios de udl sobre `syalia-srl/aegis`.
 La rama `udl/deploy` es la base de upstream más **todas** las ramas de cambio, y
 lo que se instala en los servidores es una etiqueta suya: `udl-AAAA.MM.DD`.
 
-- Remotos: `origin` = `syalia-srl/aegis` (upstream), `fork` = `UDLDavid/aegis`.
-- Base de esta serie: `origin/main` = `a2c8d5ed` (349 commits por delante de
-  `v2.22.0`; upstream todavía no etiqueta 3.x, así que la «3.x» es `main`).
-- Tamaño: 27 commits, 64 ficheros, +3.725 / −188 (series A y B), más la serie C
-  (1 commit, 9 ficheros, +170 / −4).
-- PRs: **#1114** `pool-attribution`, abierto — «A session's pool, not its
-  harness, decides whose account it spends». **#1115** `pool-connection`,
-  draft — «A claude-code agent on an account of its own: the connection».
-  **#1136** `fix/message-delta-context`, abierto (issue #1135) — «take a
-  session's context from the message_delta when assistant lines say 0»; sale de
-  `origin/main`, no depende de A ni de B.
-- Los mensajes de los commits citan también #1113, que es el PR de origen de la
-  serie; no es de este fork.
+- Remotos (en `~/proyectos/aegis`): `origin` = `UDLDavid/aegis` (este fork),
+  `upstream` = `syalia-srl/aegis`.
+- Base actual (2026-12-31, `udl-2026.12.31`): `upstream/main` = `b6277ff9`
+  (release 2.23.1), unida con un merge sobre la serie anterior (`3fe1ab31`).
+  La versión de `pyproject.toml` es la de upstream: 2.23.1.
+- PRs a upstream, todos abiertos y todos dentro de `udl/deploy`: #1114
+  `pool-attribution`, #1115 `pool-connection`, #1136 `fix/message-delta-context`,
+  #1214 `fix/cache-usage-from-result` (entró como `36f27430`), #1215
+  `fix/price-agent-model`, #1225 `cascade-cross-harness`, #1249
+  `issue-1244-session-lineage-env` (entró como el #2 del fork) y #1311
+  `issue-1310-artifact-offline-state`.
+- Solo del fork: la serie D (Command Code), este `FORK.md` y el método delfoss
+  (`AGENTS.md`, `.claude/settings.json`, #10 y #11 del `main` del fork).
+
+### La unión con upstream 2.23.1 (2026-12-31)
+
+Conflictos y cómo se resolvieron (`b29a7a6e`, `9c3821e4`):
+
+- Cascada: upstream añadió SCOPE-2 (un fallo de cuota no sigue en otra cuota,
+  `Step`, `same_quota`). Se aplica con el pool de la sesión (`_cooling_pool`),
+  no con el harness, así que la caída por handoff a otro motor (serie E) sigue.
+- Login: upstream quitó el token de aegis (`claude auth login` oficial). Se
+  borró `claude/login.py`; la conexión conserva su comprobación de la clave y
+  la sonda de `doctor` en `claude/probe.py`, y quita las variables OAuth de
+  Claude por prefijo.
+- Contexto: el contexto estimado de upstream más la guarda de la serie C.
+- Cuota: los proveedores que sondean se refrescan al acabar el turno
+  (upstream), filtrados por el pool de la sesión (serie A).
+- Ayuda: los campos de conexión van en su sección «Another account».
+- Tests de navegador que ya fallan en upstream puro en esta máquina:
+  `test_tabs_reorder_per_browser_and_survive_a_reload`,
+  `test_the_worker_forgets_the_views_of_closed_windows` y
+  `test_a_long_press_on_a_tab_opens_the_sheet_and_a_card_keeps_its_menu`.
 
 ## Reglas de este fork
 
@@ -28,9 +48,9 @@ lo que se instala en los servidores es una etiqueta suya: `udl-AAAA.MM.DD`.
    código: se regenera desde la rama de arriba y se vuelve a etiquetar.
 4. La etiqueta de despliegue es anotada y apunta al commit exacto que debe
    correr en los dos servidores.
-5. **No subir `version` de `pyproject.toml`.** El enlace entre servidores compara
-   versiones (`links.py`, `BOTH_WAYS_SINCE = "3.0.0"`) y la versión sigue siendo
-   `2.22.0` en todos los builds. El build real se identifica por el `commit_id`
+5. **No subir `version` de `pyproject.toml`** por encima de la de upstream. El
+   enlace entre servidores compara versiones (`links.py`): los dos extremos
+   deben correr el mismo build. El build real se identifica por el `commit_id`
    de `direct_url.json`.
 
 ## Los cambios
@@ -121,6 +141,16 @@ el test de claves de inferencia, que ahora incluye `codex`. Prueba:
 máquina: los tests de navegador (sin Chromium) y
 `test_config_ops.py::test_doctor_detect_and_propose` (detecta los harnesses web
 instalados).
+
+### F. Artefactos sin conexión — rama `issue-1310-artifact-offline-state`, PR #1311
+
+El estado que una página escribe sin conexión se guarda y se envía al volver.
+Merge limpio.
+
+### G. Precio de un modelo de conexión — rama `fix/price-agent-model`, PR #1215
+
+`Ranking.score_for` lee un id sin prefijo bajo el proveedor de la conexión.
+Conflicto con la reescritura de `ranking.py` de upstream: se portó encima.
 
 ## Desplegar
 
