@@ -52,7 +52,8 @@ export function mentionable(sessions, key) {
 export class CommandsPart {
   // host: the composer element that holds [data-slot=menu].
   // fetch(key): Promise<catalog> for a session; run(line): send a line the
-  // overlay typed; getLine/setLine: the composer's box; meta(): its session.
+  // overlay typed; getLine/setLine: the composer's box; meta(): its session;
+  // opened(): the menu shows (the chips' popup closes).
   constructor(mount, host, opts = {}) {
     this.mount = mount;
     this.t = mount.t || labelsFor("en");
@@ -77,6 +78,7 @@ export class CommandsPart {
       t: this.t,
       getCaret: opts.getCaret,
       sessions: opts.sessions,
+      opened: opts.opened,
     });
   }
 

@@ -47,6 +47,7 @@ import { Schedules } from "./schedules.js";
 import { Help } from "./help.js";
 import { listenForOpen, pingToast, redrawFavicon, setTitle as setPageTitle, updatePing } from "./ping.js";
 import { ask, cancelAsk, choose } from "./dialog.js";
+import { ChipPop } from "./chippop.js";
 import "./pick.js";
 import { Attachments } from "./attach.js";
 import { setToastOpener, toast } from "./toast.js";
@@ -1732,6 +1733,7 @@ function report(session, entry, live = false) {
 let firstFollow = true;
 function follow(id) {
   if (app.state.shown === id) return;
+  chipPop.leave(); // it was the old session's
   const previous = app.state.shown;
   const quiet = firstFollow && id === app.opts.session;
   firstFollow = false;
@@ -1888,6 +1890,8 @@ function renderMeta(s) {
   $("chip-model").replaceChildren(factIcon("h", s.harness), web ? s.harness_label : s.model);
   $("chip-model").title = web ? app.t("composer.webModel") : s.model_id || "";
   $("chip-model").classList.toggle("click", !web);
+  if (web) $("chip-model").removeAttribute("aria-haspopup");
+  else $("chip-model").setAttribute("aria-haspopup", "listbox");
   $("chip-effort").hidden = web;
   $("chip-effort").replaceChildren(factIcon("e", s.effort), `${s.effort} effort`);
   $("chip-perm").replaceChildren(factIcon("p", s.permission), s.permission);
@@ -2343,6 +2347,8 @@ const offKeys = installKeys(
       const armed = escArmedAt;
       escArmedAt = 0;
       if (dictation.discard() || cancelAsk() || closeInstallDialog() || closePushPanel()) return;
+      // A chip's popup, when the box kept the focus (touch): before the interrupt.
+      if (chipPop.close({ back: true })) return;
       if (header.close()) return;
       if (root.dataset.side === "open") return closeSide();
       if (!keymap.hidden) help(false);
@@ -3043,21 +3049,36 @@ const menu = new CommandsPart(app, $("composer"), {
   meta: () => focused(),
   getCaret: () => input.selectionStart ?? input.value.length,
   sessions: () => mentionable(app.state.sessions, app.state.shown),
+  opened: () => chipPop.close(),
 });
+
+// The chips' popup (chippop.js, #13): a tap on a value runs its command, and
+// the box is never written.
+const chipPop = new ChipPop({
+  host: $("composer"),
+  input,
+  t: app.t,
+  touch,
+  load: () => menu.load(),
+  meta: () => focused(),
+  run: (line, session) => sendLine(line, false, [], session),
+  opening: () => menu.close(),
+});
+listen(window, "hashchange", () => chipPop.leave());
 
 for (const [id, cmd] of [
   ["chip-model", "model"],
   ["chip-effort", "effort"],
   ["chip-perm", "permission"],
 ]) {
-  $(id).classList.add("click");
-  $(id).addEventListener("click", () => {
+  const chip = $(id);
+  chip.classList.add("click");
+  chip.setAttribute("aria-haspopup", "listbox");
+  chip.setAttribute("aria-expanded", "false");
+  chip.addEventListener("mousedown", (ev) => ev.preventDefault()); // the box keeps the focus
+  chip.addEventListener("click", () => {
     if (cmd !== "permission" && focused()?.harness?.startsWith("web-")) return;
-    // Over a draft, the menu's own filter line, as Alt+/ does, so the draft stays.
-    if (input.value && !input.value.startsWith("/")) return menu.openOverlay(`/${cmd} `);
-    input.value = `/${cmd} `;
-    input.focus();
-    menu.openInline();
+    chipPop.toggle(chip, cmd);
   });
 }
 
@@ -3197,7 +3218,9 @@ input.addEventListener("keydown", (ev) => {
   if (menu.onKey(ev)) return;
   if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && !touch.matches) {
     ev.preventDefault();
-    send();
+    // Not a repeat: an Enter held over a popup or a question that gave the box
+    // the focus back would send the draft.
+    if (!ev.repeat) send();
   }
 });
 $("send").addEventListener("click", send);
@@ -3651,6 +3674,7 @@ teardown.push(
   () => spawn.destroy(),
   () => dictation.destroy(),
   () => menu.destroy(),
+  () => chipPop.destroy(),
   () => speaker.stop(),
   () => ruler.remove(),
 );

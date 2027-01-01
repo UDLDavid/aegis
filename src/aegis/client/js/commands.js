@@ -230,7 +230,7 @@ export function complete(line, catalog, meta, t) {
   return { items };
 }
 
-function rowNode(item, on) {
+export function rowNode(item, on) {
   const r = document.createElement("div");
   r.className = `cmd-row${on ? " on" : ""}`;
   const nm = document.createElement("span");
@@ -258,8 +258,10 @@ export class CommandMenu {
   // run(line): send a line from the overlay. getLine/setLine: the composer.
   // getCaret/sessions: where the caret is in the line, and the sessions an @
   // completes (completeMention); without them the menu completes / alone.
-  constructor({ box, rows, filter, load, run, getLine, setLine, meta, t, getCaret, sessions }) {
-    Object.assign(this, { box, rows, filter, load, run, getLine, setLine, meta, t, getCaret, sessions });
+  // opened(): the menu shows; whatever else is open over the composer closes.
+  constructor({ box, rows, filter, load, run, getLine, setLine, meta, t, getCaret, sessions, opened }) {
+    Object.assign(this, { box, rows, filter, load, run, getLine, setLine, meta, t, getCaret, sessions, opened });
+    this.closes = 0; // so a catalog that arrives after a close opens nothing
     this.items = [];
     this.at = 0;
     this.catalog = null;
@@ -302,11 +304,15 @@ export class CommandMenu {
     return mentionAt(this.getLine(), this.getCaret());
   }
 
+  // Whether it opened: not when it was closed while the catalog loaded.
   async show() {
+    const closes = this.closes;
     this.catalog = await this.load();
-    if (!this.catalog) return;
+    if (!this.catalog || closes !== this.closes) return false;
     this.box.hidden = false;
     this.refresh();
+    if (this.isOpen) this.opened?.();
+    return this.isOpen;
   }
 
   openInline() {
@@ -319,11 +325,11 @@ export class CommandMenu {
     this.overlay = true;
     this.filter.hidden = false;
     this.filter.value = prefix;
-    await this.show();
-    this.filter.focus();
+    if (await this.show()) this.filter.focus();
   }
 
   close() {
+    this.closes++;
     this.box.hidden = true;
     this.overlay = false;
     this.filter.hidden = true;
