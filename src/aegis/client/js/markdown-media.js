@@ -11,7 +11,8 @@
 // of the Web Lock aegis.media.<page>, and tells the others over the channel
 // aegis.media what it stored. Deleted clips are not downloaded again until the
 // person asks. On a device that will not store them, only the clips the frame
-// asks for are downloaded, and are held in memory.
+// asks for are downloaded, and are held in memory; the next open tries the
+// device again.
 //
 // Another tab can hold a newer list of the page, or have forgotten the page: a
 // clip that arrives and is no longer asked for is left out until the row is
@@ -130,6 +131,10 @@ class Media {
     this.#revision = revision;
     this.#shown = held;
     this.#take(assets);
+    if (!this.#keeps) {
+      this.#keeps = true; // the device may have room by now
+      this.#memory.clear(); // fetched again, to be stored
+    }
     this.#failed.clear();
     this.#lost.clear();
     this.#pardon();

@@ -1305,3 +1305,28 @@ def test_a_tab_left_behind_does_not_delete_the_new_clips(server, browser):  # no
     second.wait_for_timeout(1000)
     assert stored(second) == shas(clip(3))
     context.close()
+
+
+def test_a_device_with_room_again_stores_the_clips(server, browser):  # noqa: F811
+    context = browser.new_context()
+    context.add_init_script(
+        "const real = navigator.storage.estimate.bind(navigator.storage);"
+        "window.full = true;"
+        "navigator.storage.estimate = () =>"
+        " window.full ? Promise.resolve({ quota: 1, usage: 1 }) : real();"
+    )
+    pg = context.new_page()
+    media(pg, server, {"a.mp4": clip(1)}, css=CLIP_CSS)
+    expect(pg.locator(LINE)).to_contain_text(
+        "This device cannot keep the media.", timeout=10_000
+    )
+    plays(pg, "a.mp4")
+    assert stored(pg) == []
+    pg.evaluate("window.full = false")
+    # Showing the page again tries the device again.
+    pg.locator(".acard .view").click()
+    expect(pg.locator("#viewer " + LINE)).to_contain_text(
+        ON_DEVICE + "0.0 MB", timeout=10_000
+    )
+    assert stored(pg) == shas(clip(1))
+    context.close()
