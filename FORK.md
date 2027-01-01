@@ -19,6 +19,8 @@ lo que se instala en los servidores es una etiqueta suya: `udl-AAAA.MM.DD`.
 - Solo del fork: la serie D (Command Code), la serie H (popup de los chips, #15
   del fork), este `FORK.md` y el método delfoss (`AGENTS.md`,
   `.claude/settings.json`, #10 y #11 del `main` del fork).
+- Rama todavía sin PR: `issue-1312-artifact-assets` (serie I, primera parte del
+  #1312 de upstream).
 
 ### La unión con upstream 2.23.1 (2026-12-31)
 
@@ -169,6 +171,39 @@ Fallos de esta máquina en `udl-2027.01.01` que también da `udl-2026.12.31`:
 como CommonJS), `test_a_long_press_on_a_tab_opens_the_sheet_and_a_card_keeps_its_menu`
 y, con la CPU cargada,
 `test_a_sessions_patch_redraws_only_its_own_tab_and_card`.
+
+### I. Artefactos que abren sin conexión — rama `issue-1312-artifact-assets`
+
+Qué se rompe sin esto: sin conexión no se puede abrir una página Markdown, las
+respuestas sin enviar viven en la pestaña (`sessionStorage`) y se pierden al
+cerrar la app, y un Send que no llegó al agente responde «enviado» al repetirlo
+sin entregar nada. Es la primera parte del #1312; los vídeos y los assets son la
+segunda y no están aquí. Sale de `f72b2e40` (el #1310, la serie F) y entra con un
+merge, sin conflictos de texto. `session.py` y `transcript/entries.py` cambian en
+los dos lados: `send_failed` solo se registra en un envío con nonce de canvas,
+así que el «continue» de la cascada (`_fall`) no lo toca.
+
+| commit | qué hace | prueba |
+| --- | --- | --- |
+| `5445c32b` | spec: assets de artefacto que se reproducen sin conexión | — |
+| `785a4622` | spec: las preguntas del revisor, resueltas | — |
+| `759ff9ee` | plan de la primera parte | — |
+| `2f0f0e41` | páginas y respuestas sin enviar se guardan en el dispositivo | `tests/test_artifact_offline_open_browser.py` |
+| `f8e9c0d2` | la cola sale de la pestaña y pasa a `markdown-queue.js` | `tests/test_artifact_*_browser.py tests/test_markdown_conflicts_browser.py` |
+| `6847c96f` | pregunta antes de pisar otro dispositivo y soporta una respuesta de guardado perdida | `tests/test_artifact_offline_open_browser.py tests/test_artifact_revisions.py` |
+| `7d9a1940` | plan: dónde la cola se aparta de la spec | — |
+| `a2dd406a` | abrir una página desde el dispositivo sin conexión | `tests/test_artifact_offline_open_browser.py` |
+| `9d0cd1cf` | las respuestas en espera salen cuando el servidor responde, desde cualquier pantalla | `tests/test_artifact_offline_open_browser.py` |
+| `29ffe221` | pregunta antes de enviar una página que cambió; sin bucles ni duplicados | `tests/test_artifact_offline_open_browser.py tests/test_artifact_revisions.py` |
+| `85258efa` | ofrece las respuestas que una página cerrada no pudo recibir | `tests/test_artifact_offline_open_browser.py tests/test_artifact_revisions.py` |
+| `33ac9dde` | docs: páginas que abren sin conexión | — |
+| `0d375840` | test: retener todas las lecturas en la prueba de lectura parada | `tests/test_artifact_offline_open_browser.py` |
+| `8ddd69f1` | contesta un Send que llegó antes de archivar su sesión | `tests/test_artifact_revisions.py` |
+| `42e3b9b8` | las respuestas enviadas como mensaje llegan una vez y ninguna se pierde | `tests/test_artifact_offline_open_browser.py` |
+| `d9cc2981` | test: tras un Send que llegó, leer solo la respuesta en cola | `tests/test_artifact_offline_open_browser.py` |
+| `4ff75d1f` | una entrega de canvas fallida no cuenta como recibida | `tests/test_artifact_revisions.py` |
+| `8175a9f3` | sin Web Locks, leer la fila antes de que una cola envíe | `tests/test_artifact_offline_open_browser.py` |
+| `e6248a3b` | docs: las reglas de la entrega fallida y de no tener Web Locks | — |
 
 ## Desplegar
 
