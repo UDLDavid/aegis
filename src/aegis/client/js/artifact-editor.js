@@ -52,17 +52,23 @@ export function setPreview(view, extension) {
 
 export async function artifactEditor(parent, files, onChange) {
   const views = {};
+  const extensions = {};
   for (const [file, text] of Object.entries(files)) {
-    const state = buffer(text, [
+    extensions[file] = [
       await language(langOf("artifact." + file)),
       EditorView.updateListener.of(update => {
         if (update.docChanged) onChange?.();
       }),
-    ]);
-    const view = views[file] = new EditorView({ parent, state });
+    ];
+    const view = views[file] = new EditorView({ parent, state: buffer(text, extensions[file]) });
     view.dom.hidden = true;
   }
   return {
+    // Give up what was typed, undo history included. onChange does not hear it.
+    reset(files) {
+      for (const [file, view] of Object.entries(views))
+        view.setState(buffer(files[file], extensions[file]));
+    },
     show(file, extension = []) {
       const active = views[file];
       for (const view of Object.values(views)) view.dom.hidden = view !== active;

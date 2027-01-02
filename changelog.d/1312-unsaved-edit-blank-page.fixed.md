@@ -1,0 +1,1 @@
+- **A Markdown page is no longer blank while an edit waits to be saved.** With no connection, a change made in Rich Edit or Source left Interactive empty until the connection came back. The card now says the edit is waiting, and **Discard edit** drops it and shows the page again; unsent answers stay queued (#1312).

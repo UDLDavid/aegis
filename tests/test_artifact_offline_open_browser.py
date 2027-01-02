@@ -1930,3 +1930,151 @@ def test_answers_typed_after_a_send_that_arrived_are_what_stays(server, browser)
     assert item["value"]["response"] == {"qty": 5}
     other.close()
     context.close()
+
+
+# An edit to the sources waiting to be saved: the page does not run until the
+# server has seen it, and the card says so instead of showing nothing.
+
+HELD = ".markdown-stage .markdown-held"
+HELD_WAITING = (
+    "An edit to this page is waiting for the connection. "
+    "The page runs again once the edit is saved."
+)
+
+
+def mistype(pg, text="8nn"):
+    """Type into the page's Markdown in Rich Edit and go back to Interactive."""
+    click(pg, "Rich Edit")
+    pg.locator(".markdown-stage .cm-content:visible").click()
+    pg.keyboard.type(text)
+    queued(pg, text)
+    click(pg, "Interactive")
+
+
+@pytest.mark.parametrize("discard", [True, False])
+def test_an_edit_waiting_offline_says_so_and_can_be_discarded(server, browser, discard):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    net.cut()
+    form(pg).fill("7")
+    queued(pg, '"qty":7')
+    mistype(pg)
+    expect(pg.locator(HELD)).to_contain_text(HELD_WAITING)
+    expect(pg.locator(".markdown-run iframe")).to_have_count(0)
+    if discard:
+        click(pg, "Discard edit")
+        expect(form(pg)).to_have_value("7")
+        expect(pg.locator(HELD)).to_have_count(0)
+        expect(pg.locator(STATUS)).to_have_text(WAITING)
+        # Only the edit went: the answer is still owed, and no source is.
+        (row,) = rows(pg)
+        assert ["value" in item for item in row["draft"]["pending"]] == [True]
+        click(pg, "Rich Edit")
+        expect(pg.locator(".markdown-stage .cm-content:visible")).not_to_contain_text(
+            "8nn"
+        )
+        click(pg, "Interactive")
+    net.restore()
+    expect(pg.locator(STATUS)).to_have_text(
+        "Saved r1" if discard else "Saved r2", timeout=BACK
+    )
+    unqueued(pg)
+    shown(pg)
+    expect(pg.locator(HELD)).to_have_count(0)
+    # A kept edit that changes the structure resets the answers, as ever.
+    if discard:
+        assert last_answer(server, aid) == {"qty": 7}
+    click(pg, "Source")
+    source = pg.locator(".markdown-stage .cm-content:visible")
+    if discard:
+        expect(source).not_to_contain_text("8nn")
+    else:
+        expect(source).to_contain_text("8nn")
+    context.close()
+
+
+def test_an_edit_left_when_the_app_was_closed_offline_can_be_discarded(
+    server,  # noqa: F811
+    browser,  # noqa: F811
+):
+    context = browser.new_context()
+    aid, url = visit(context, server)
+    server.stop()
+    tab = context.new_page()
+    tab.goto(url)
+    expect(form(tab)).to_have_value("4")
+    mistype(tab)
+    tab.close()
+    tab = context.new_page()
+    tab.goto(url)
+    expect(tab.locator(HELD)).to_contain_text(HELD_WAITING, timeout=BACK)
+    click(tab, "Discard edit")
+    shown(tab)
+    expect(form(tab)).to_have_value("4")
+    expect(tab.locator(STATUS)).to_have_text("Saved copy r1 · no connection")
+    unqueued(tab)
+    server.start()
+    expect(tab.locator(STATUS)).to_have_text("Saved r1", timeout=BACK)
+    assert last_answer(server, aid) == {"qty": 4}
+    context.close()
+
+
+def test_a_send_behind_a_discarded_edit_still_goes(server, browser):  # noqa: F811
+    context = browser.new_context()
+    net = Net(context)
+    pg = context.new_page()
+    aid = create(pg, server, FORM, STYLE, PROGRAM)
+    net.cut()
+    form(pg).fill("7")
+    queued(pg, '"qty":7')
+    click(pg, "Rich Edit")
+    pg.locator(".markdown-stage .cm-content:visible").click()
+    pg.keyboard.type("8nn")
+    queued(pg, "8nn")
+    click(pg, "Send to Agent")
+    queued(pg, "nonce")
+    click(pg, "Interactive")
+    click(pg, "Discard edit")
+    expect(form(pg)).to_have_value("7")
+    expect(pg.locator(STATUS)).to_have_text(QUEUED)
+    net.restore()
+    expect(sent(pg, aid)).to_have_count(1, timeout=BACK)
+    unqueued(pg)
+    expect(pg.get_by_role("button", name="Discard send")).to_have_count(0)
+    assert last_answer(server, aid) == {"qty": 7}
+    context.close()
+
+
+def refuse_saves(ws):
+    """Answer every markdown.save with an error no list of codes names."""
+    upstream = ws.connect_to_server()
+
+    def request(raw):
+        m = json.loads(raw)
+        if m.get("op") != "markdown.save":
+            return upstream.send(raw)
+        error = dict(code="boom", message="No such luck")
+        ws.send(json.dumps(dict(t="reply", id=m["id"], error=error)))
+
+    ws.on_message(request)
+    upstream.on_message(ws.send)
+
+
+def test_a_refused_edit_can_be_discarded(server, page):  # noqa: F811
+    page.route_web_socket("**/ws", refuse_saves)
+    aid = create(page, server, FORM, STYLE, PROGRAM)
+    form(page).fill("4")
+    unqueued(page)
+    mistype(page)
+    expect(page.locator(STATUS)).to_have_text("Save failed: boom: No such luck")
+    expect(page.locator(HELD)).to_contain_text(
+        "An edit to this page is not saved. The page runs again once it is."
+    )
+    click(page, "Discard edit")
+    expect(form(page)).to_have_value("4")
+    unqueued(page)
+    expect(page.locator(STATUS)).to_have_text("Saved r1")
+    expect(page.locator(".markdown-stage button", has_text="Retry")).to_have_count(0)
+    assert last_answer(server, aid) == {"qty": 4}

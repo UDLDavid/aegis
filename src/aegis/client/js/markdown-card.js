@@ -6,6 +6,13 @@ import { openMedia } from "./markdown-media.js";
 import { closeQueue, openQueue } from "./markdown-queue.js";
 
 const REASONS = { sent: " after your Send", age: " after 7 days without opening it", space: " to make room" };
+// What the card says where the page would run, by what holds the edit
+// (markdown-queue.js, editHeld).
+const HELD = {
+  waiting: "An edit to this page is waiting for the connection. The page runs again once the edit is saved.",
+  stuck: "An edit to this page is not saved. The page runs again once it is.",
+  saving: "Saving an edit to this page. The page runs again in a moment.",
+};
 const mb = (bytes) => (bytes < 10 * 1048576 ? (bytes / 1048576).toFixed(1) : String(Math.round(bytes / 1048576)));
 
 // The line that says how the page's clips stand on this device and how much
@@ -198,7 +205,25 @@ export async function mountMarkdown(stage, key, id, upload) {
     for (const name of asked) give(name);
   }
   model.notify = value => frame?.contentWindow?.postMessage({action:"saved",value}, "*");
+  const held = document.createElement("div");
+  held.className = "markdown-held";
+  const why = document.createElement("p");
+  const discard = button("Discard edit", async () => {
+    if (!model.discardEdit()) return;
+    editor.reset(draft.files);
+  });
+  held.append(why, discard);
+  // In place of the page while an edit to its sources is not saved. A frame
+  // already on screen stays, and in a conflict the choice above speaks.
+  function drawHeld() {
+    const state = mode === "Interactive" && !frame && !model.conflict && model.editHeld();
+    if (!state) return held.remove();
+    if (why.textContent !== HELD[state]) why.textContent = HELD[state];
+    discard.disabled = state === "saving";
+    if (!held.isConnected) run.append(held);
+  }
   function launch() {
+    drawHeld();
     if (mode !== "Interactive" || frame || draft.pending.some(x => x.files)) return;
     asked.clear();
     frame = interactive(draft.files, {state:draft.state,theme:themeVars()});
@@ -296,6 +321,7 @@ export async function mountMarkdown(stage, key, id, upload) {
       launch();
       return;
     }
+    drawHeld();
     const remote = model.conflict;
     const compare = document.createElement("pre");
     compare.className = "markdown-conflict";

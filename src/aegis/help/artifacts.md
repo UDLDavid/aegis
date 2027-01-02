@@ -84,6 +84,15 @@ pages opened last. One never opened here says so and opens on return. If the
 device cannot store (private mode, no space), the card says so: stay connected
 until your answers are sent.
 
+An edit to the page itself, made in **Rich Edit** or **Source**, is different:
+the page does not run again until the server has saved it. In **Interactive**
+the card says so, such as "An edit to this page is waiting for the connection",
+with **Discard edit**. That drops the unsent edit, its undo history included,
+and shows the page as the server last had it, with or without a connection.
+Your unsent answers stay queued, and a Send pressed after the edit still goes,
+without it. An edit that already reached the server, when only the reply was
+lost, cannot be discarded this way: it shows when the connection returns.
+
 If the page was closed, or the session archived or removed, before your answers
 went out, they are not thrown away. The card shows them under "Not sent" with
 **Copy**, **Send as message** and **Discard**; Send as message puts them in the
