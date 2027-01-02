@@ -495,22 +495,22 @@ def test_no_cleanup_touches_an_answer(server, browser):
 - Modify: `src/aegis/mcp.py` (`ARTIFACTS`) and its hashes in `tests/test_mcp_primer.py`, the docstrings of `artifact_create` and `artifact_send`, `src/aegis/help/artifacts.md` (new section "Videos, audio and images in a page"), `src/aegis/help/phone.md`, `DESIGN.md`, the spec, `tests/test_live.py`
 - Create: `changelog.d/1312-artifact-videos.added.md`
 
-- [ ] **Step 1: Write what changed**
+- [x] **Step 1: Write what changed**
 
 - **Agents:** put files in the folder `assets` names, write `<video data-asset="clip01.mp4" controls playsinline>`, then publish; the limits; a new name for new content; H.264 with AAC in MP4 plays everywhere; adding clips keeps the answers if `artifact.js` and the fields stay the same and no wrapper is added; a page published before this is updated by making `assets/` beside its `artifact.md`.
 - **People:** that a clip plays full screen from its own controls, the media line, when clips are deleted, and that a Send deletes them, so send when finished.
 - **Spec:** status "implemented", the departures above, and its English translation for the PR.
 
-- [ ] **Step 2: Add the live case** `test_real_claude_publishes_a_clip` to `tests/test_live.py`: asked for a page that shows a given MP4, the real agent publishes one whose `markdown.read` lists it. Run it alone with `-k`.
+- [x] **Step 2: Add the live case** `test_real_claude_publishes_a_clip` to `tests/test_live.py`: asked for a page that shows a given MP4, the real agent publishes one whose `markdown.read` lists it. Run it alone with `-k`.
 
-- [ ] **Step 3: Run the gates for what changed**
+- [x] **Step 3: Run the gates for what changed**
 
 Run: `make lint-docs && make changelog-check && uv run pytest -q tests/test_help_pages.py tests/test_labels.py tests/test_mcp_primer.py tests/test_artifact_assets.py`
 Expected: all pass.
 
-- [ ] **Step 4: Rehearse the real case** on a fresh server through `aegis-dev` (`know-how/smoke-testing.md`), never the person's own. Copy the pilot's source and its 40 clips out of `~/.aegis/state`, reading only. Publish them as one page; at 390 px let it download, stop the server, close the browser, reopen, play all 40, answer all 27, start the server, and read the 27 answers in the agent's message. Screenshots at 1440 and 390 px of: downloading, waiting, ready, deleted after a Send, and a device that cannot store.
+- [x] **Step 4: Rehearse the real case** on a fresh server through `aegis-dev` (`know-how/smoke-testing.md`), never the person's own. Copy the pilot's source and its 40 clips out of `~/.aegis/state`, reading only. Publish them as one page; at 390 px let it download, stop the server, close the browser, reopen, play all 40, answer all 27, start the server, and read the 27 answers in the agent's message. Screenshots at 1440 and 390 px of: downloading, waiting, ready, deleted after a Send, and a device that cannot store.
 
-- [ ] **Step 5: Commit** `docs(artifacts): describe videos inside a page (#1312)`
+- [x] **Step 5: Commit** `docs(artifacts): describe videos inside a page (#1312)`
 
 - [ ] **Step 6: Hand over, without pushing, merging or deploying**
 
@@ -542,6 +542,7 @@ Expected: all pass.
 - **A message written offline takes the room of clips,** as an answer does (`outboxAppend`); appends and discards of one draft now go one at a time.
 - **Beyond the listed interface:** `devicestore.js` has `mdMediaGet` and `mdMediaSweep`; `artifacts.js` has `forgetMedia`.
 - **`test_real_claude_publishes_a_clip`, like every live case here, needs a signed-in claude,** which `tests/conftest.py` hides: on the VPS it was run once with `CLAUDE_CONFIG_DIR` removed for the run.
+- **The rehearsal ran `aegis serve` straight from the worktree** with the fake claude publishing, not through `aegis-dev`, and covered both real pages: 40 of 40 and 46 of 46 clips played with the server stopped and the browser reopened, and all 27 answers of each arrived on return.
 
 ## Left out on purpose
 

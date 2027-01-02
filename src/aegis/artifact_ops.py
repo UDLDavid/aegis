@@ -303,7 +303,9 @@ def register_artifact_ops(app: App) -> None:
         """Create a shared Markdown document. Write paths.md, paths.css
         and paths.js, then artifact_send with id and revision=0. Use
         aegis.state({response,view}) for silent saves. Only the person sends
-        answers. Use file_send for standalone files.
+        answers. Video, audio and images of the page go in the folder assets
+        names, each shown by data-asset="name" on a video, audio or img
+        element. Use file_send for standalone files.
         """
         s = own(caller)
         if p.state is not None:
@@ -365,7 +367,9 @@ def register_artifact_ops(app: App) -> None:
     @r.op("artifact.send", ArtifactSend, agent=True)
     async def send(p: ArtifactSend, caller):
         """Publish the three draft files at the given base revision. Pass revision=0 on
-        first publication. Use dock to place the card beside the transcript.
+        first publication. The files the page names with data-asset are published
+        with it from assets/: at most 20 MB each, 200 MB and 500 files a page.
+        Use dock to place the card beside the transcript.
         """
         s = own(caller)
         try:
