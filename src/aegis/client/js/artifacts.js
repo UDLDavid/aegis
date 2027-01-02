@@ -24,10 +24,11 @@
 
 import { canvasOf, setupCanvas } from "./canvas-doc.js";
 import { stageFile } from "./attach.js";
-import { pageStateAll, pageStateDrop, pageStatePut } from "./devicestore.js";
+import { mdMediaAll, pageStateAll, pageStateDrop, pageStatePut } from "./devicestore.js";
 import {
   PARKED, UNREACHED, flushQueues, sending, setupQueues, unsentFor,
 } from "./markdown-queue.js";
+import { dropMedia, movedAt, resumeMedia, setupMedia } from "./markdown-media.js";
 import { unsentPanel } from "./markdown-unsent.js";
 import { cancelAsk, choose } from "./dialog.js";
 import { markNeedsNet } from "./net.js";
@@ -110,7 +111,8 @@ let waitOnline = async () => {};
 let local = () => true; // the key's session is on this server, not a linked one
 // A socket that stalls without closing answers nothing and keeps a queue
 // waiting on it: drop it, so the queue goes out again. The size term lets a
-// slow link that is still moving a page finish. A Send or a reopen may also just
+// slow link that is still moving a page finish, and while clips are arriving
+// the link is slow, not dead: wait on, for up to a minute. A Send or a reopen may also just
 // take long, while its session starts again: it costs one socket, not one every
 // 10 s.
 const dropped = new Set(); // Sends and reopens a socket was already dropped for
@@ -118,15 +120,23 @@ const WRITES = new Set([
   "markdown.state", "markdown.save", "markdown.send", "session.send", "session.reopen",
 ]);
 const STALL_MS = 10000;
+const MOVING_MS = 5000; // a clip byte this recent means the link still carries
+const PATIENCE_MS = 60000;
 function queueCall(key, op, params) {
   const reply = call(op, params, key);
   if (!WRITES.has(op)) return reply;
   const once = params?.nonce ?? (op === "session.reopen" ? `reopen ${key}` : undefined);
   if (dropped.has(once)) return reply;
-  const late = setTimeout(() => {
+  const started = Date.now();
+  const stalled = () => {
+    if (Date.now() - movedAt() < MOVING_MS && Date.now() - started < PATIENCE_MS) {
+      late = setTimeout(stalled, MOVING_MS);
+      return;
+    }
     if (once) dropped.add(once);
     drop();
-  }, STALL_MS + JSON.stringify(params ?? {}).length / 4);
+  };
+  let late = setTimeout(stalled, STALL_MS + JSON.stringify(params ?? {}).length / 4);
   return reply.finally(() => clearTimeout(late));
 }
 
@@ -137,8 +147,12 @@ export function setup(opts) {
   go = opts.go ?? go;
   waitOnline = opts.waitOnline ?? waitOnline;
   local = opts.local ?? local;
+  setupMedia({ base: opts.via, reachable: opts.reachable });
   call = opts.call; // (op, params, key) -> Promise; key names the session
-  setupQueues({ call: queueCall, changed: redrawUnsent });
+  setupQueues({
+    call: queueCall, changed: redrawUnsent,
+    accepted: (key, id) => dropMedia(key, id, "sent"),
+  });
   entryOf = opts.entry;
   keyNow = opts.key;
   setupCanvas(call, keyNow, waitOnline, opts.confirmVersion);
@@ -577,6 +591,7 @@ function showMissing(key, id) {
 // As flushPages, for Markdown pages: the sessions `own` accepts are reachable,
 // so cards that could not open try again and what is queued goes out.
 export async function flushMarkdown(own = () => true) {
+  resumeMedia(own);
   for (const [stage, { id, key }] of [...stranded]) {
     if (!own(key)) continue;
     stranded.delete(stage);
@@ -598,6 +613,26 @@ export async function flushMarkdown(own = () => true) {
         },
       },
     });
+}
+
+// The sessions `own` accepts that `has` does not are archived or deleted, and
+// the server has deleted their pages' files: the clips here go too. So do those
+// of a page closed while no screen here drew its card: each one with clips
+// stored is asked about, which is few (KEEP_BYTES).
+export async function sessionsChanged(own, has) {
+  for (const { key, id, bytes } of await mdMediaAll()) {
+    if (!own(key)) continue;
+    if (has(key) && !(bytes && (await closed(key, id)))) continue;
+    await dropMedia(key, id, null);
+  }
+}
+
+const closed = (key, id) =>
+  call("markdown.read", { artifact_id: id }, key).then((page) => page.closed, () => false);
+
+// A page's card drawn closed: its clips go.
+export function forgetMedia(id, key = keyNow()) {
+  if (key) dropMedia(key, id, null);
 }
 
 // Ended documents have no executable bridge or editor. Keep the saved

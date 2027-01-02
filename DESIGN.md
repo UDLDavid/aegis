@@ -1500,7 +1500,8 @@ changed while the page was closed. Offline, what needs the server is disabled
 (`.needs-net`, `js/net.js`), and a socket refused with 4401 empties the device
 (#342), except what the person has not sent: the Markdown queues (`mdqueue`)
 and historical pages' unsent state (`pages`). The Markdown page copies
-(`mdpages`), the last fifty opened, go with the rest.
+(`mdpages`), the last fifty opened, go with the rest, and so do their clips
+(`mdclips`, `mdmedia`).
 
 **A message written offline waits as a draft.** One per session, in the device
 store's outbox (`js/outbox.js`); writing again appends to it. On reconnect each
@@ -2004,6 +2005,31 @@ writes run off the event loop. An immediate SQLite transaction serializes
 the nonce check and reservation. The transcript
 also records the message nonce, so a restart between acceptance and receipt
 confirmation can replay the request without repeating the message.
+
+**A page carries its own clips.** The video, audio and image files a Markdown
+page names with `data-asset` are published with it (`artifact_assets.py`):
+checked and copied off the loop into the sent-files store, so `/files`, `/via`
+and the host policy serve them with no route of their own, and listed per
+revision in the page's database. A file is copied once per page and a name
+means one content for the page's life. Closing the page or archiving its
+session deletes the copies and the draft's `assets/` folder.
+
+On the device, `markdown-media.js` downloads them into `mdclips`, one page
+per tab at a time (the Web Lock `aegis.media.<page>`), and counts a clip only
+when it arrives whole and its SHA-256 matches. The frame keeps its opaque
+origin and has no network: it asks for a file as its element nears the screen,
+is handed a `Blob`, and makes its own `blob:` address, which is all
+`media-src` and `img-src` add to its policy.
+
+Clips are a cache and answers are not, which the stores keep apart. The
+device deletes clips after an accepted Send with nothing else owed, when the
+page ends (a page closed unseen is asked about with `markdown.read` as the
+server's sessions arrive), after 7 days unused, over 300 MB in all, longest
+unused first and only once the server answers a download, so that nothing goes
+that could not come back, and on the person's word; every one of these goes through `dropMedia`, which
+touches only `mdmedia` and `mdclips`, remembers why, and tells the other tabs.
+A device that will not take an answer or a message written offline deletes
+clips until it does.
 
 **Existing Canvas documents remain editable until closed.** The record
 identifies the format. Closed Canvas and Markdown cards can read snapshots

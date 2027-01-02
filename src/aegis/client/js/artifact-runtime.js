@@ -3,14 +3,18 @@ import { bootstrap } from "./markdown-bootstrap.js";
 
 // A new opaque window for every run. Only the supplied JS file executes.
 // Pass CSS and JS as data so closing tags in either file remain literal.
+// The frame has an opaque origin and no network. A page's clips reach it as
+// Blobs it makes its own addresses for, which is all blob: in the policy allows.
 export function interactive({ md, css, js }, initial = null) {
   const frame = document.createElement("iframe");
   frame.title = "Interactive document";
   frame.sandbox = "allow-scripts";
+  // Read when the frame loads, so set before srcdoc: a clip can go full screen.
+  frame.allow = "fullscreen";
   const nonce = crypto.randomUUID();
   const data = JSON.stringify([css, js, initial]).replaceAll("<", "\\u003c");
   frame.srcdoc = `<!doctype html><meta charset="utf-8">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src data: blob:; media-src blob:; base-uri 'none'">
     <script nonce="${nonce}">
       (() => {
       const [sheet, program, initial] = JSON.parse(${JSON.stringify(data)});

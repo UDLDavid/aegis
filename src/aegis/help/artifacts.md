@@ -1,8 +1,9 @@
 ---
 title: Artifacts
 kind: howto
-when: showing the person a page they can click, tune or answer, editing together in the document, keeping a page in view, or sending a screenshot or final presentation
+when: showing the person a page they can click, tune or answer, editing together in the document, putting videos, audio or images inside a page, keeping a page in view, or sending a screenshot or final presentation
 hints:
+  - A page can carry its own videos; they stay on your phone and play with no connection. #videos-audio-and-images-in-a-page
   - Ask an agent to send a table with table_send, then add notes in the document.
   - Use Send to Agent or Alt+Enter in the document to send your changes.
 ---
@@ -102,6 +103,116 @@ Only the server accepting your answers, or you, removes them from the device:
 **Send as message** and **Discard** on that panel, **Use published** on a
 conflict and **Discard send** on a refused Send. The last two delete what they
 name without sending it.
+
+## Videos, audio and images in a page
+
+A Markdown page can carry its own clips. The person's device downloads them
+by itself, plays them inside the page with or without a connection, and
+deletes them when they are no longer needed.
+
+### Put files in a page
+
+`artifact_create` also answers `assets`, the absolute path of a folder beside
+`artifact.md`. Put the files there and name each with `data-asset` on a
+`video`, `audio` or `img` element. Give it no `src`: the page has no network,
+and aegis fills it in.
+
+```html
+<video data-asset="clip01.mp4" controls playsinline></video>
+<audio data-asset="take02.m4a" controls></audio>
+<img data-asset="map.png" alt="Route map">
+```
+
+Then publish with `artifact_send` or `artifact_update` as usual. The reply
+adds `assets: {count, bytes, unused}`; `unused` lists the files in the folder
+that the page does not name, which are not published. `artifact_read` lists a
+revision's files as `assets`, each with `name`, `size`, `sha256`, `type` and
+`url`; `url` is null when the server no longer has the file.
+
+- Types: `.mp4 .m4v .webm .mov .ogv .mp3 .m4a .ogg .opus .wav .flac .aac .png
+  .jpg .jpeg .gif .webp .avif .svg`. H.264 with AAC in an `.mp4` plays
+  everywhere; other codecs may not play on the person's phone.
+- Limits: 20 MB a file, 200 MB and 500 files a page (1 MB is 1024 × 1024
+  bytes). They do not count towards the 256 KiB of the three sources.
+- A name is a file directly in `assets/`, not starting with a dot, of at most
+  120 characters. A symbolic link is refused: copy the file.
+- A name means one content for the life of the page, because a device keeps
+  what it downloaded. To change a file, give it a new name. A new version
+  downloads only what is new.
+- A clip plays full screen from its own controls, and a script may call
+  `requestFullscreen()` from a click.
+- `data-asset-state` on each element says `waiting`, `ready` or `missing`.
+
+### Files the script uses
+
+A script can create media elements, or change their `data-asset`. A file
+named only in `artifact.js` is published when its whole name appears there: a
+name the script puts together from pieces (`"clip" + n + ".mp4"`) is not
+found, so write the names out, in a list for instance.
+
+A publish is refused with no_asset when the current revision has a file that
+`artifact.js` still names and the folder no longer has it. Without this, a
+page whose folder was deleted would drop the file without a word, and every
+device would delete it. Put the file back in `assets/`, or take its name out
+of the script. A name used only in the Markdown is refused the same way.
+
+### When a publish is refused
+
+Nothing is published and nothing is copied; the message names the file and
+the limit: no_asset (not in the folder), bad_asset (a folder, a link or a
+bad name), asset_type, asset_too_large, assets_too_large,
+too_many_assets, asset_changed (other content under a published name).
+
+### Keep the person's answers
+
+Adding or removing clips keeps the answers of a form, as long as
+`artifact.js` and the fields stay the same and no element is added around a
+clip: put the `video` directly inside an element the page already has, or as a
+block of its own. A new `div` or `figure` wrapper, or a change to the script,
+starts the form again, as any other such change does.
+
+A page published before it had any clips has no `assets/` folder: create one
+beside its `artifact.md`, put the files there, and `artifact_update` against
+the current revision.
+
+Closing the page, or archiving its session (a handoff archives it too),
+deletes the server's copies and the `assets/` folder. Keep the originals
+somewhere else: after a session is reopened, the card says the server no
+longer has the media until you publish the files again.
+
+### What the person sees
+
+Opening the page with a connection downloads its clips, three at a time. A
+line under the toolbar says how it stands and how much room it takes:
+
+| The line says | Meaning |
+|---|---|
+| Media: 34 of 244 · 12 of 45 MB | Downloading. Each clip plays as soon as it arrives. |
+| … · goes on when the connection is back | What is left waits for the network. |
+| Media on this device · 45 MB | Everything is here, and plays with no connection. |
+| Media deleted from this device … · 45 MB to download | Press **Download again** to get it back. |
+| The server no longer has this page's media. Ask the agent to publish it again. | The files are gone from the server. |
+| Some media arrives damaged from the server. Open the page again to retry. | A file came whole three times and was not what the page lists. Opening the page tries again; if it goes on, ask the agent to publish it under a new name. |
+| This device cannot keep the media. It plays while you are connected. | Private mode, or no room. The page works with a connection. |
+| clip07.mp4 cannot be played on this device | Its format is one this browser cannot decode. The rest of the page works. |
+
+Clips are deleted from the device by themselves:
+
+- when the server accepts your **Send to Agent** and nothing of the page is
+  waiting, so send when you have finished watching: to watch again you
+  download again. The page on screen goes on playing what it has loaded;
+- when the page is closed or its session archived: at once on a screen that
+  shows it, else the next time aegis connects;
+- after 7 days without using the page: opening it, playing its clips and
+  going back to it all count, with or without a connection;
+- when the clips of all pages pass 300 MB, those of the page used longest
+  ago. This happens as another page starts to download, so with no connection
+  nothing is deleted for room;
+- when the device is too full to keep an answer or a message you wrote;
+- when you press **Delete from this device**.
+
+Deleted clips are not downloaded again until you press **Download again**.
+None of this ever deletes an answer.
 
 ## Example form
 

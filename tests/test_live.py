@@ -356,6 +356,66 @@ async def test_real_claude_lands_an_artifact_and_hears_the_pick(tmp_path: Path):
         await asyncio.wait_for(task, 30)
 
 
+async def test_real_claude_publishes_a_clip(tmp_path: Path):
+    """The real binary, asked for a page that shows a given video, puts it in
+    the folder artifact_create names and publishes it with the page (#1312)."""
+    import asyncio
+
+    import uvicorn
+
+    from aegis.app import App
+    from aegis.roots import make_roots
+    from aegis.web import build_web
+
+    from .test_agents import _free_port
+
+    claude = shutil.which("claude")
+    assert claude, "claude is not on PATH"
+    (tmp_path / ".aegis.yaml").write_text(
+        f"agents:\n  haiku: {{harness: claude-code, model: {HAIKU}, effort: low, permission: full}}\n"
+    )
+    video = (Path(__file__).parent / "fixtures" / "clip.mp4").read_bytes()
+    (tmp_path / "pelican.mp4").write_bytes(video)
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}"
+    app = App(make_roots(tmp_path, None), claude_bin=claude, base_url=base)
+    server = uvicorn.Server(
+        uvicorn.Config(
+            build_web(app, "t", {f"127.0.0.1:{port}"}), port=port, log_level="warning"
+        )
+    )
+    task = asyncio.create_task(server.serve())
+    await until(lambda: server.started, timeout=10, what="uvicorn")
+    try:
+        # A harness newer than this release was tested with asks a person once.
+        r = await app.registry.call(
+            "session.spawn", {"agent": "haiku", "untested": "once"}
+        )
+        s = app.sessions.sessions[r["log_id"]]
+        await s.send(
+            "Show me pelican.mp4, from your working directory, playing inside an "
+            "aegis artifact page that says which bird it is. Then end your turn."
+        )
+        await until(
+            lambda: (
+                s.status == "idle" and any(e["kind"] == "artifact" for e in s.entries())
+            ),
+            timeout=240,
+            what="the page with the video",
+        )
+        (art,) = [e for e in s.entries() if e["kind"] == "artifact"]
+        read = await app.registry.call(
+            "markdown.read", dict(log_id=s.log_id, artifact_id=art["id"])
+        )
+        assert [(f["name"], f["size"]) for f in read["assets"]] == [
+            ("pelican.mp4", len(video))
+        ]
+        assert "data-asset" in read["md"]
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, 30)
+
+
 async def test_real_claude_builds_a_controls_and_preview_canvas(tmp_path: Path):
     """The real binary docks a page of controls and the report they shape,
     one under the other, from dock= alone; a slider's release reaches it as

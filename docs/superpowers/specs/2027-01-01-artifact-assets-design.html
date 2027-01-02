@@ -6,7 +6,7 @@ h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:1.8rem;border-bottom:1px soli
 @media(prefers-color-scheme:dark){body{color:#e6e9ee;background:#14181e}h2{border-color:#333b47}code{background:#232a34}}
 </style>
 <h1>Videos inside an artifact, with no connection and without losing answers</h1>
-<p>Issue syalia-srl/aegis#1312. Status: <b>part 1 implemented, part 2 proposed</b>.</p>
+<p>Issue syalia-srl/aegis#1312. Status: <b>both parts implemented</b>.</p>
 
 <h2>What for</h2>
 <p>To review, from a phone on a bad connection, pages with hundreds of short clips (up to about 80&nbsp;MB) without losing the answers.</p>
@@ -54,7 +54,7 @@ h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:1.8rem;border-bottom:1px soli
 </ul>
 <h2>4. Cleanup</h2>
 <ul>
-<li>The clips are deleted: when the server <b>accepts</b> a Send and nothing is pending; when the page is closed or the session archived; after 7 days without opening it; and, if the total goes over 300&nbsp;MB, those of the page used longest ago.</li>
+<li>The clips are deleted: when the server <b>accepts</b> a Send and nothing is pending; when the page is closed or the session archived; after 7 days without using it; and, if the total goes over 300&nbsp;MB, those of the page used longest ago, only while the server is answering.</li>
 <li>Pending answers are <b>never</b> deleted by themselves.</li>
 <li>When aegis starts, clips no page claims and half-done downloads are removed.</li>
 <li>The card always says how much space it takes, with «Delete from phone» and «Download again».</li>
@@ -76,7 +76,7 @@ h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:1.8rem;border-bottom:1px soli
 <h2>Delivery</h2>
 <ol>
 <li><b>First part:</b> opening with no connection, and pending answers surviving the app being closed. Useful by itself. Implemented: <code>docs/superpowers/plans/2027-01-01-artifact-offline-open.md</code> records where it departs from this text.</li>
-<li><b>Second part:</b> the videos and the cleanup.</li>
+<li><b>Second part:</b> the videos and the cleanup. Implemented: <code>docs/superpowers/plans/2027-01-01-artifact-videos.md</code> records where it departs from this text. In short: files are kept once per page, not once per session; a clip also plays full screen; adding clips keeps the answers only because the server now ignores them when it compares two versions; archiving a session deletes the server's copies, so a reopened page has to be published again; and a message written offline takes the room of clips, as an answer does.</li>
 </ol>
 <p>Each part: a clean branch with a PR to upstream, and also joined to the fork's <code>udl/deploy</code>, which is what gets installed.</p>
 

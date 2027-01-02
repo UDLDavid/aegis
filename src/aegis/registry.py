@@ -26,7 +26,7 @@ from typing import Any
 
 
 from .archive import Position, count_workers, page as archive_page
-from . import attention, cache, guards, restarts, secret_store
+from . import artifact_assets, attention, cache, guards, restarts, secret_store
 from .cascade import Step
 from .cgroups import SessionCgroups
 from .config import CONTEXT_DEFAULTS
@@ -1350,6 +1350,7 @@ class Registry(Host):
             self._group_changed(s.spec.group)
         s.archived = True
         s.artifacts.flush_all()  # a page's last coalesced write, before the store shuts
+        root, drafts = s.state_root, s.drafts
         s.store.close()
         meta = s.meta()
         self.metas.write(meta)
@@ -1361,6 +1362,11 @@ class Registry(Host):
             self.schedules.changed()
         if self.workflows is not None:
             self.workflows.changed()
+        # The pages' media ends with the session (a handoff archives here too).
+        try:
+            await asyncio.to_thread(artifact_assets.drop_session, root, drafts, log_id)
+        except Exception:
+            log.exception("aegis: %s's artifact files were not deleted", log_id)
 
     def reopen(self, log_id: str) -> Session:
         if log_id in self.sessions:

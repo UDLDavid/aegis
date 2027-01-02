@@ -1,7 +1,8 @@
 """Immutable three-file snapshots. Only the server opens the database.
 
 A session owns the card. The draft paths are the agent's working copy and
-are never populated from a read, nor overwritten by a browser autosave.
+are never populated from a read, nor overwritten by a browser autosave. The
+media files a page names are published with them (``artifact_assets``).
 """
 
 import asyncio
@@ -12,7 +13,7 @@ from contextlib import contextmanager, closing
 from pathlib import Path
 from pydantic import BaseModel, Field
 
-from . import artifact_changes, artifacts, attachments, tables
+from . import artifact_assets, artifact_changes, artifacts, attachments, tables
 from .ops import OpError
 
 FILES = ("md", "css", "js")
@@ -46,11 +47,20 @@ def draft(session, a):
         path = directory / f"artifact.{key}"
         path.touch()
         paths[key] = str(path)
+    # The database exists from now on: it is how the end of the session finds the
+    # folder of a draft that a restart made the board forget.
+    with database(path_for(session, a)):
+        pass
     return dict(id=a.id, title=a.title, revision=0, paths=paths)
 
 
+def pages(state_root: Path, log_id: str) -> Path:
+    """The folder of a session's page databases, one per artifact."""
+    return state_root / "markdown" / log_id
+
+
 def path_for(session, a):
-    return session.state_root / "markdown" / session.log_id / f"{a.id}.db"
+    return pages(session.state_root, session.log_id) / f"{a.id}.db"
 
 
 @contextmanager
@@ -61,6 +71,7 @@ def database(path: Path):
             (revision INTEGER PRIMARY KEY, md TEXT, css TEXT, js TEXT, author TEXT)""")
         db.execute("""CREATE TABLE IF NOT EXISTS interactions
             (version INTEGER PRIMARY KEY, revision INTEGER, value TEXT, review INTEGER)""")
+        db.execute(artifact_assets.SCHEMA)
         yield db
 
 
@@ -82,6 +93,13 @@ def snapshot(db, a, revision=None):
     )
 
 
+def with_assets(session, db, read):
+    """A read of a revision with its files; no key when it has none."""
+    if rows := artifact_assets.listing(session.state_root, db, read["revision"]):
+        return read | dict(assets=rows)
+    return read
+
+
 def interaction(db):
     row = db.execute(
         "SELECT version,value,review FROM interactions ORDER BY version DESC LIMIT 1"
@@ -91,31 +109,86 @@ def interaction(db):
     return dict(version=row[0], state=json.loads(row[1]), review=bool(row[2]))
 
 
+def join(node, previous, text):
+    """Add text after ``previous``, a child of ``node``; at the start when None."""
+    if previous is None:
+        node.text = (node.text or "") + (text or "")
+    else:
+        previous.tail = (previous.tail or "") + (text or "")
+
+
+def without_assets(node):
+    """Take out every clip and image with ``data-asset``, keeping what follows
+    it: adding or removing one changes no answer. True when any was taken.
+
+    HTML5 ignores the slash in ``<video />``, so an element left unclosed holds
+    the rest of the page: all but its sources and tracks stays in its place."""
+    taken, previous = False, None
+    for child in list(node):
+        inside = without_assets(child)
+        clip = child.tag in ("video", "audio", "img") and "data-asset" in child.attrib
+        # The paragraph Markdown wraps a clip in goes with it.
+        emptied = (
+            inside
+            and child.tag == "p"
+            and "data-markdown-prose" in child.attrib
+            and not len(child)
+            and not (child.text or "").strip()
+        )
+        taken = taken or inside
+        if not clip and not emptied:
+            previous = child
+            continue
+        at = list(node).index(child)
+        node.remove(child)
+        if clip:
+            join(node, previous, child.text)
+            for held in child:
+                if held.tag in ("source", "track"):
+                    join(node, previous, held.tail)
+                else:
+                    node.insert(at, held)
+                    at, previous = at + 1, held
+        join(node, previous, child.tail)
+        taken = True
+    return taken
+
+
+def collapse_space(node):
+    """Write every run of whitespace one way, except where it is content."""
+    literal = node.tag in ("pre", "textarea", "script", "style")
+    if not literal:
+        node.text = " ".join((node.text or "").split()) or None
+    for child in node:
+        if not literal:
+            child.tail = " ".join((child.tail or "").split()) or None
+            collapse_space(child)
+
+
 def compatible(old, new):
     if old["js"] != new["js"]:
         return False
     if old["md"] == new["md"]:
         return True
 
+    # Taking a clip out leaves the newlines around it behind, so on a page with
+    # clips the layout of whitespace is not compared.
+    clips = "data-asset" in old["md"] + new["md"]
+
     def shape(text):
         # Ignore plain Markdown paragraphs and heading text only outside
         # controls. Keep labels, HTML blocks, code and nested text intact.
-        from html5lib import parseFragment
-        from markdown_it import MarkdownIt
-
-        md = MarkdownIt("commonmark", {"html": True})
-        tokens = md.parse(text)
-        for token in tokens:
-            if token.type in ("paragraph_open", "heading_open"):
-                token.attrSet("data-markdown-prose", "")
-        html = md.renderer.render(tokens, md.options, {})
-        root = parseFragment(html, namespaceHTMLElements=False, scripting=True)
-        keep = []
+        root = artifact_assets.fragment(text)
+        # Text after a complete block may still be part of the same
+        # Markdown HTML token. Only ignore it outside the element, and do so
+        # before a clip is taken out and hands its tail to a neighbour.
         for node in root:
-            # Text after a complete block may still be part of the same
-            # Markdown HTML token. Only ignore it outside the element.
             if node.tail and node.tail.startswith("\n"):
                 node.tail = None
+        if clips:
+            without_assets(root)
+        keep = []
+        for node in root:
             if "data-markdown-prose" in node.attrib:
                 if node.tag == "p" and not len(node):
                     continue
@@ -125,6 +198,8 @@ def compatible(old, new):
                     node[-1].tail = None
             keep.append(node)
         root[:] = keep
+        if clips:
+            collapse_space(root)
         return [(n.tag, n.attrib, n.text, n.tail, len(n)) for n in root.iter()]
 
     return shape(old["md"]) == shape(new["md"])
@@ -222,22 +297,31 @@ def replayed(db, base, files, version, prior):
     return prior
 
 
-def publish(session, a, base, files=None, version=None, *, table=None):
+def read_draft(session, a):
+    directory = artifacts.draft_dir(session.drafts, a.id)
+    files = {}
+    for key in FILES:
+        path = directory / f"artifact.{key}"
+        try:
+            if not path.is_file() or path.is_symlink():
+                raise OpError("bad_file", f"Expected a regular file: {path.name}")
+            with path.open("rb") as f:
+                files[key] = f.read(LIMIT + 1).decode()
+        except (OSError, UnicodeError) as e:
+            raise OpError("unreadable", f"Cannot read {path.name} as UTF-8") from e
+    return files
+
+
+def publish(
+    session, a, base, files=None, version=None, *, table=None, draft=None, assets=None
+):
+    """``files`` is a person's save. An agent publishes the draft: ``draft``
+    when the caller already read it, with the ``assets`` rows prepared for it."""
     if base is None:
         raise OpError("bad_revision", "Specify the Markdown base revision")
     author = "person" if files is not None else "agent"
     if files is None:
-        directory = artifacts.draft_dir(session.drafts, a.id)
-        files = {}
-        for key in FILES:
-            path = directory / f"artifact.{key}"
-            try:
-                if not path.is_file() or path.is_symlink():
-                    raise OpError("bad_file", f"Expected a regular file: {path.name}")
-                with path.open("rb") as f:
-                    files[key] = f.read(LIMIT + 1).decode()
-            except (OSError, UnicodeError) as e:
-                raise OpError("unreadable", f"Cannot read {path.name} as UTF-8") from e
+        files = draft or read_draft(session, a)
     if sum(len(files[k].encode()) for k in FILES) > LIMIT:
         raise OpError("too_large", "Sources must fit in 256 KiB together")
     with database(path_for(session, a)) as db:
@@ -274,6 +358,10 @@ def publish(session, a, base, files=None, version=None, *, table=None):
             "INSERT INTO sources VALUES (?,?,?,?,?)",
             (base + 1, *[files[k] for k in FILES], author),
         )
+        if author == "person":
+            artifact_assets.inherit(db, base, base + 1)
+        else:
+            artifact_assets.record(db, base + 1, assets or [])
     if a.status == "draft":
         session.artifacts.land(a, "", "artifact.md", a.caption, None)
     elif author == "agent":
@@ -453,7 +541,8 @@ def register(app):
         session, a = resolve(app, p, reading=True)
         with database(path_for(session, a)) as db:
             db.execute("BEGIN IMMEDIATE")
-            return snapshot(db, a) | current_interaction(db, a)
+            read = snapshot(db, a) | current_interaction(db, a)
+            return with_assets(session, db, read)
 
     @app.registry.op("markdown.save", Save, names=(("log_id", "session"),))
     async def save(p: Save, caller):

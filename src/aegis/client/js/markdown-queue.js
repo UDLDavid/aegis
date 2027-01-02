@@ -51,6 +51,7 @@ const models = new Map(); // page -> {opening, model, carded}
 let round = Promise.resolve(); // the flushQueues under way, or the last one
 let call = async () => {};
 let changed = () => {};
+let onAccepted = () => {};
 let moved = null; // the takeover of the older queue, once per page load
 let asked = false; // for storage the browser will not clear, once per page load
 const byHand = new Set(); // rows the person is sending as a message right now
@@ -73,10 +74,12 @@ const pageOf = (key, id) => `${key}\n${id}`;
 const uuid = () => crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 // `call(key, op, params)` reaches the session `key` names; `changed()` hears
-// that a queue on this device changed.
+// that a queue on this device changed; `accepted(key, id)` that the server took
+// a Send and this device owes it nothing more of that page.
 export function setupQueues(opts) {
   call = opts.call;
   changed = opts.changed ?? changed;
+  onAccepted = opts.accepted ?? onAccepted;
 }
 
 export function openQueue(key, id) {
@@ -431,6 +434,10 @@ async function open(key, id, claimRow) {
     }
   }
   const page = remote ?? kept;
+  // The files the page lists, from the last read: a reply to a save has none,
+  // and a read with none means none. A copy kept before pages had files says
+  // nothing, which removes nothing from the device.
+  const listOf = (read) => ({ assets: read.assets ?? [], listed: read.revision });
   const draft = unsent ?? {
     version: page.version,
     state: page.state,
@@ -458,6 +465,9 @@ async function open(key, id, claimRow) {
     status: "",
     memory: false, // the device refused to store the queue
     copy: !remote, // opened from the device, not yet checked against the server
+    // The page's files, and `listed`, the revision whose list they are.
+    ...(remote ? listOf(remote) : { assets: kept?.assets, listed: kept?.listed ?? kept?.revision }),
+    kept: Promise.resolve(), // the copy being written to the device
     behind: false, // the server holds something newer than this copy
     waiting: false, // the last call did not reach the server
     // What keeps the queue here: conflict, invalid, refused, or one of PARKED.
@@ -483,7 +493,10 @@ async function open(key, id, claimRow) {
   };
   // What the device opens this page from next time, with no connection.
   function keepCopy({ revision, version, md, css, js, state }) {
-    return mdPagePut(key, id, { title: model.title, revision, version, md, css, js, state });
+    const { title, assets, listed } = model;
+    return (model.kept = mdPagePut(key, id, {
+      title, revision, version, md, css, js, state, assets, listed,
+    }));
   }
   function forgetTabCopy() {
     if (tabCopy) sessionStorage.removeItem(tabCopy);
@@ -640,8 +653,9 @@ async function open(key, id, claimRow) {
     if (draft.pending.length) return flush(); // written while it was read
     // A save of this card's came back meanwhile: the read is the older one.
     if (draft.revision !== revision || draft.version !== version) return;
+    Object.assign(model, listOf(latest));
     if (latest.revision === revision && latest.version === version) {
-      if (!model.copy) return;
+      if (!model.copy) return model.update(); // the list may be news
       model.copy = false;
       keepCopy(latest);
       if (idle) status("Saved r" + revision);
@@ -671,6 +685,7 @@ async function open(key, id, claimRow) {
   // The page or its answers moved under the queue: the person chooses.
   function clash(remote) {
     model.copy = model.behind = false; // the server has been heard
+    Object.assign(model, listOf(remote));
     model.conflict = remote;
     stays("conflict");
     status("Conflict");
@@ -742,6 +757,7 @@ async function open(key, id, claimRow) {
             clash(remote);
             return;
           }
+          Object.assign(model, listOf(remote));
           saved = remote;
         }
         // Only a local grid save can advance a captured answer. Follow
@@ -771,6 +787,11 @@ async function open(key, id, claimRow) {
       }
       keepCopy({ ...draft.confirmed.files, revision: draft.revision, version: draft.version, state: draft.confirmed.state });
       status(accepted ? "Accepted" : "Saved r" + draft.revision);
+      if (accepted)
+        written.then(async () => {
+          // Another tab's row of the page, or an answer typed since, is still owed.
+          if (!draft.pending.length && !(await mdQueueFor(key, id)).length) onAccepted(key, id);
+        });
       if (heldBack) {
         heldBack = false;
         tabs?.postMessage(pageOf(key, id));
@@ -809,7 +830,10 @@ async function open(key, id, claimRow) {
     reading.then(
       async (late) => {
         // Kept before anything else: a slow link must not be read for nothing.
-        if (model.copy) await keepCopy(late);
+        if (model.copy) {
+          model.assets = listOf(late);
+          await keepCopy(late);
+        }
         reached();
       },
       (error) => {

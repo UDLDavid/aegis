@@ -49,10 +49,16 @@ device before, and what you answer or send there waits on the device and goes
 out when the connection returns (see the artifacts page, Markdown pages with
 no connection).
 
+Videos, audio and images inside such a page play too, once its line says
+"Media on this device": open the page with a connection and let it finish
+before you leave. The device deletes them after your Send, after 7 days
+without using the page, or to make room (see the artifacts page, Videos,
+audio and images in a page).
+
 Anything that needs the server is disabled offline: starting a session,
 archiving or closing one, attachments, dictation and saving Settings. When the
 connection returns, everything turns live without a reload. A browser whose
-sign-in stops working forgets everything it kept, except answers not yet sent:
+sign-in stops working forgets everything it kept, clips included, except answers not yet sent:
 a page's saved state and a Markdown page's queue stay on the device, readable
 there by whoever can use this browser, until you sign in and they are sent, or
 you discard them.

@@ -8,7 +8,7 @@ lo que se instala en los servidores es una etiqueta suya: `udl-AAAA.MM.DD`.
   `upstream` = `syalia-srl/aegis`.
 - Base actual (desde 2026-12-31, `udl-2026.12.31`): `upstream/main` = `b6277ff9`
   (release 2.23.1), unida con un merge sobre la serie anterior (`3fe1ab31`).
-  Etiqueta actual: `udl-2027.01.01.1`, la misma base más las series H e I.
+  Etiqueta actual: `udl-2027.01.02`, la misma base más las series H e I.
   La versión de `pyproject.toml` es la de upstream: 2.23.1.
 - PRs a upstream, todos abiertos y todos dentro de `udl/deploy`: #1114
   `pool-attribution`, #1115 `pool-connection`, #1136 `fix/message-delta-context`,
@@ -19,8 +19,8 @@ lo que se instala en los servidores es una etiqueta suya: `udl-AAAA.MM.DD`.
 - Solo del fork: la serie D (Command Code), la serie H (popup de los chips, #15
   del fork), este `FORK.md` y el método delfoss (`AGENTS.md`,
   `.claude/settings.json`, #10 y #11 del `main` del fork).
-- Rama todavía sin PR: `issue-1312-artifact-assets` (serie I, primera parte del
-  #1312 de upstream).
+- Ramas todavía sin PR: `issue-1312-artifact-assets` y
+  `issue-1312-artifact-videos` (serie I, las dos partes del #1312 de upstream).
 
 ### La unión con upstream 2.23.1 (2026-12-31)
 
@@ -172,13 +172,13 @@ como CommonJS), `test_a_long_press_on_a_tab_opens_the_sheet_and_a_card_keeps_its
 y, con la CPU cargada,
 `test_a_sessions_patch_redraws_only_its_own_tab_and_card`.
 
-### I. Artefactos que abren sin conexión — rama `issue-1312-artifact-assets`
+### I. Artefactos sin conexión, con vídeos — ramas `issue-1312-artifact-assets` y `issue-1312-artifact-videos`
 
 Qué se rompe sin esto: sin conexión no se puede abrir una página Markdown, las
 respuestas sin enviar viven en la pestaña (`sessionStorage`) y se pierden al
 cerrar la app, y un Send que no llegó al agente responde «enviado» al repetirlo
-sin entregar nada. Es la primera parte del #1312; los vídeos y los assets son la
-segunda y no están aquí. Sale de `f72b2e40` (el #1310, la serie F) y entra con un
+sin entregar nada. Es la primera parte del #1312 (la segunda, los vídeos, está
+más abajo). Sale de `f72b2e40` (el #1310, la serie F) y entra con un
 merge, sin conflictos de texto. `session.py` y `transcript/entries.py` cambian en
 los dos lados: `send_failed` solo se registra en un envío con nonce de canvas,
 así que el «continue» de la cascada (`_fall`) no lo toca.
@@ -204,6 +204,48 @@ así que el «continue» de la cascada (`_fall`) no lo toca.
 | `4ff75d1f` | una entrega de canvas fallida no cuenta como recibida | `tests/test_artifact_revisions.py` |
 | `8175a9f3` | sin Web Locks, leer la fila antes de que una cola envíe | `tests/test_artifact_offline_open_browser.py` |
 | `e6248a3b` | docs: las reglas de la entrega fallida y de no tener Web Locks | — |
+
+#### Segunda parte: vídeos, audio e imágenes — rama `issue-1312-artifact-videos`
+
+Qué se rompe sin esto: una página Markdown no puede llevar ficheros, y sin
+conexión no hay vídeos que ver mientras se responde. El agente los deja en
+`assets/` y los nombra con `data-asset`; el dispositivo los descarga solo y los
+borra cuando ya no hacen falta, sin tocar nunca una respuesta. Sale de
+`e6248a3b` (el final de la primera parte) y entra con un merge, sin conflictos.
+Plan y desviaciones: `docs/superpowers/plans/2027-01-01-artifact-videos.md`.
+
+Volver atrás cuesta: la base IndexedDB del navegador pasa de la versión 3 a la 4
+(almacenes `mdclips` y `mdmedia`). Un build anterior no puede abrirla
+(`VersionError`), así que en cada dispositivo que ya cargó este build se queda
+sin copia local, y los mensajes y respuestas sin enviar quedan ocultos hasta
+volver a un build con la versión 4. Antes de volver atrás, que cada dispositivo
+haya enviado lo suyo. En el servidor, la tabla `assets` de cada página se añade
+sin tocar las demás; un build anterior no borra los ficheros ya copiados.
+
+| commit | qué hace | prueba |
+| --- | --- | --- |
+| `61462b42` | plan de la segunda parte | — |
+| `4f2f1a4c` | el agente publica vídeo, audio e imágenes con la página | `tests/test_artifact_assets.py` |
+| `27463a2e` | borra los ficheros de la página al cerrarla o archivar la sesión | `tests/test_artifact_assets.py` |
+| `4232d504` | el dispositivo guarda los clips | `tests/test_artifact_media_browser.py` |
+| `f99d9299` | la página los reproduce desde el dispositivo | `tests/test_artifact_media_browser.py` |
+| `2cd4f8d5` | las descargas se reanudan; con enlace lento las respuestas van primero | `tests/test_artifact_media_browser.py` |
+| `e9162463` | lista cada fichero con el tamaño de su copia | `tests/test_artifact_assets.py` |
+| `1d712198` | comparar versiones conserva lo que tenga un elemento multimedia sin cerrar | `tests/test_artifact_assets.py` |
+| `f9022953` | borra los ficheros de un borrador también tras un reinicio | `tests/test_artifact_assets.py` |
+| `ae6d2cca` | no deja quitar un clip que el script aún nombra | `tests/test_artifact_assets.py` |
+| `5c308048` | abandona un clip que llega dañado una y otra vez | `tests/test_artifact_media_browser.py` |
+| `c5f7fe57` | estilo: tipos para `ty` | `tests/test_artifact_assets.py` |
+| `25117adb` | corta la descarga que una versión nueva ya no pide | `tests/test_artifact_media_browser.py` |
+| `b602e78b` | en un dispositivo lleno, los clips ceden sitio a las respuestas | `tests/test_artifact_media_browser.py` |
+| `37e30963` | pide el fichero nuevo si un script renombra el elemento | `tests/test_artifact_media_browser.py` |
+| `265d105b` | conserva los clips que una versión nueva o aún en pantalla necesita | `tests/test_artifact_media_browser.py` |
+| `7bf7018b` | vuelve a probar el dispositivo al abrir la página | `tests/test_artifact_media_browser.py` |
+| `1d3a6d93` | estilo: formato de los tests | `tests/test_artifact_media_browser.py` |
+| `a19fdd0e` | una página sin clips no dibuja la línea de medios | `tests/test_artifact_media_browser.py` |
+| `c09e16a7` | borra los clips cuando ya no hacen falta | `tests/test_artifact_media_browser.py` |
+| `6ba5632a` | docs: vídeos dentro de una página | — |
+| `11a45d0d` | revisión: sin conexión no borra clips; usar la página cuenta; cierres no vistos | `tests/test_artifact_media_browser.py` |
 
 ## Desplegar
 
