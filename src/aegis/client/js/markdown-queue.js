@@ -480,6 +480,8 @@ async function open(key, id, claimRow) {
     flush,
     keep,
     cancel,
+    editHeld,
+    discardEdit,
     drop,
     reached,
     settled: () => written,
@@ -628,6 +630,37 @@ async function open(key, id, claimRow) {
       !same([draft.files, draft.state], [draft.confirmed.files, draft.confirmed.state]);
     resume();
     if (stale) written.then(() => model.reload());
+  }
+  // Why an edit to the sources is not saved yet, or null with none queued:
+  // "waiting" for the server, "stuck" until the person acts, or "saving". The
+  // page does not run meanwhile, and its card says so (markdown-card.js).
+  function editHeld() {
+    if (!draft.pending.some((item) => item.files)) return null;
+    if (model.waiting) return "waiting";
+    return model.error || model.why || message ? "stuck" : "saving";
+  }
+  // The person gave up their edit to the sources, and nothing else: answers and
+  // a Send go on, on the sources the server holds. An edit that is on its way
+  // cannot be taken back, so nothing is dropped then.
+  function discardEdit() {
+    if (busy || byHand.has(qid) || yielding || model.conflict) return false;
+    const first = draft.pending.findIndex((item) => item.files);
+    if (first < 0) return false;
+    draft.files = { ...draft.confirmed.files };
+    // A Send behind the edit has not left the device. It stood on the sources
+    // that go, and would be refused as changed content.
+    for (const item of draft.pending.slice(first))
+      if (item.nonce) {
+        item.snapshot = { ...item.snapshot, files: draft.files };
+        delete item.reconcile;
+      }
+    if (first === 0) model.error = null; // a refusal was of the edit
+    draft.pending.splice(0, draft.pending.length, ...draft.pending.filter((item) => !item.files));
+    message = undefined; // what is left is a new message
+    if (!draft.pending.length || (model.why === "refused" && !model.error)) model.why = "";
+    resume();
+    if (model.copy && !draft.pending.length) status(`Saved copy r${draft.revision} · no connection`);
+    return true;
   }
   // The person gave up these answers.
   function drop() {
