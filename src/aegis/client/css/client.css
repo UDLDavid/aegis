@@ -2828,3 +2828,14 @@
 .aegis :is(.viewer,.docked) .markdown-stage .markdown-run iframe{height:100%}
 .aegis :is(.viewer,.docked) .markdown-edit .cm-editor{min-height:100%}
 .aegis .markdown-stage:has(>.canvas-controls[hidden]) .cm-activeLine{background:transparent}
+/* A phone gives the page the height (#1312): the status shares its row with the
+   file input and the media text with its button, each text wrapping in place. */
+@media (max-width:640px){
+  .aegis :is(.viewer,.docked) .markdown-stage>.canvas-controls{gap:4px 8px;padding:4px 8px}
+  .aegis :is(.viewer,.docked) .markdown-stage>.canvas-controls>input[type=file]{flex:1 1 150px}
+  .aegis :is(.viewer,.docked) .markdown-stage>.markdown-media{padding:4px 8px}
+  .aegis :is(.viewer,.docked) .markdown-media>span{flex:1 1 150px}
+}
+@media (max-width:640px) and (pointer:coarse){
+  .aegis :is(.viewer,.docked) .markdown-stage input::file-selector-button{min-height:44px}
+}
