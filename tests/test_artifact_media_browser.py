@@ -1859,6 +1859,7 @@ def test_a_phone_has_one_row_of_controls(
     assert min(got["targets"]) >= 44, got
     stage.get_by_role("button", name="Source").tap()
     expect(rich).to_be_hidden()
+    expect(more).to_be_focused()  # Alt+Enter still sends
     expect(stage.locator(".markdown-edit")).to_be_visible()
 
     # A tap elsewhere closes the menu.
@@ -1901,4 +1902,24 @@ def test_a_phone_says_how_much_media_has_arrived_and_when_it_is_offline(
     expect(now).to_have_text("Media 25%", timeout=10_000)
     ctx.set_offline(True)
     expect(now).to_have_text("Offline")
+    ctx.close()
+
+
+def test_a_phone_does_not_call_a_failing_download_offline(
+    server,  # noqa: F811
+    browser,  # noqa: F811
+    page,  # noqa: F811
+):
+    media(page, server, big("a.mp4", "b.mp4"))
+    ctx = browser.new_context(
+        viewport={"width": 412, "height": 892},
+        has_touch=True,
+        storage_state=page.context.storage_state(),
+    )
+    pg = ctx.new_page()
+    pg.route(re.compile(r".*/files/.*/b\.mp4"), lambda r: r.fulfill(status=500))
+    pg.goto(page.url)
+    pg.locator(".acard .view").tap()
+    expect(pg.locator("#viewer " + NOW)).to_have_text("Media waiting", timeout=10_000)
+    expect(pg.locator("#viewer " + LINE)).to_be_visible()
     ctx.close()

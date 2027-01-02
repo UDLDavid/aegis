@@ -23,19 +23,21 @@ const PHONE = "(max-width:640px)";
 
 // What that row says, from the status a wide card shows and the page's clips:
 // a problem first, then clips arriving, answers waiting to go, and clips ready.
-function nowLine(status, media) {
+function nowLine(status, media, unkept) {
   const clips = media?.status;
   const idle = /^(Saved r\d+|Accepted)?$/.test(status);
   if (status.startsWith("Send queued")) return "Send queued";
   if (status.startsWith("On this device") || status.startsWith("Goes out")) return "Queued";
   if (status.endsWith("no connection")) return "Offline";
+  if (status.startsWith("Attached: ") && !navigator.onLine) return "Offline";
   if (!idle) return status;
-  if (clips?.total && clips.state === "waiting") return "Offline";
   if (!navigator.onLine) return "Offline";
+  // Downloads that failed and wait to be tried again, on a working network.
+  if (clips?.total && clips.state === "waiting") return "Media waiting";
   if (clips?.total && clips.state === "loading")
     return `Media ${Math.floor((100 * clips.bytes) / clips.of)}%`;
   if (status === "Accepted") return status;
-  return clips?.total && clips.state === "ready" ? "Ready offline" : "Saved";
+  return clips?.total && clips.state === "ready" && !unkept ? "Ready offline" : "Saved";
 }
 
 // The line that says how the page's clips stand on this device and how much
@@ -57,7 +59,7 @@ function mediaLine() {
     line.hidden = !media.synced;
     if (!total) return false;
     // A phone's row of controls already says these three.
-    line.classList.toggle("routine", ["loading", "waiting", "ready"].includes(state) && !failed.length);
+    line.classList.toggle("routine", (["loading", "ready"].includes(state) || (state === "waiting" && !navigator.onLine)) && !failed.length);
     const progress = `Media: ${done} of ${total} · ${mb(bytes)} of ${mb(of)} MB`;
     const here = held ? ` · ${mb(held)} MB on this device` : "";
     let text = {
@@ -138,6 +140,7 @@ export async function mountMarkdown(stage, key, id, upload) {
   picker.onchange = async () => {
     if (!picker.files.length) return;
     submit.disabled = picker.disabled = model.uploading = true;
+    drawNow();
     try {
       model.attachment = await upload(picker.files[0]);
       model.attachmentName = picker.files[0].name;
@@ -309,6 +312,8 @@ export async function mountMarkdown(stage, key, id, upload) {
   });
   const modes = [...controls.querySelectorAll("button")].filter(b => b !== submit);
   function openMenu(open) {
+    // Focus stays in the card, where Alt+Enter listens.
+    if (!open && menu.contains(document.activeElement)) more.focus();
     menu.hidden = !open;
     more.setAttribute("aria-expanded", open);
     const clip = media?.status;
@@ -319,8 +324,7 @@ export async function mountMarkdown(stage, key, id, upload) {
     drawNow();
   }
   function drawNow() {
-    const attached = model.attachment && "Attached: " + model.attachmentName;
-    const text = attached || nowLine(status.textContent, media);
+    const text = model.uploading ? "Uploading…" : nowLine(status.textContent, media, model.memory);
     if (now.textContent !== text) now.textContent = now.title = text;
   }
   const phone = matchMedia(PHONE);
@@ -332,17 +336,28 @@ export async function mountMarkdown(stage, key, id, upload) {
     } else controls.replaceChildren(...modes, submit, status, picker);
   }
   lay();
-  phone.addEventListener("change", lay, {signal});
-  for (const type of ["online", "offline"]) window.addEventListener(type, drawNow, {signal});
+  // These last as long as the row is on screen, not as long as `signal`: the
+  // same page mounted in the viewer retires this card, which stays behind it.
+  const row = new AbortController();
+  const onRow = (target, type, fn, capture) => target.addEventListener(type, event => {
+    if (controls.isConnected) fn(event);
+    else row.abort();
+  }, {capture, signal: row.signal});
+  onRow(phone, "change", lay);
+  for (const type of ["online", "offline"]) onRow(window, type, () => {
+    if (media) clips.draw(media);
+    drawNow();
+  });
   for (const b of modes) b.addEventListener("click", () => openMenu(false), {signal});
   picker.addEventListener("change", () => openMenu(false), {signal});
-  document.addEventListener("pointerdown", event => {
+  onRow(document, "pointerdown", event => {
     if (!menu.contains(event.target) && !more.contains(event.target)) openMenu(false);
-  }, {capture: true, signal});
+  }, true);
   // A tap inside the page's frame only shows here as the window losing focus.
-  window.addEventListener("blur", () => {
-    if (document.activeElement === frame) openMenu(false);
-  }, {signal});
+  onRow(window, "blur", () => {
+    if (controls.contains(document.activeElement)) return;
+    if (document.activeElement?.tagName === "IFRAME") openMenu(false);
+  });
   for (const file of Object.keys(draft.files))
     tabs.append(button("artifact."+file, () => show("Source", file)));
   // An agent update can arrive while a control has focus, or while a
