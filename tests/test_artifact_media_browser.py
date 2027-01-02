@@ -1795,3 +1795,59 @@ def test_a_page_closed_unseen_loses_its_clips_at_the_next_connect(server, browse
     waits(tab, lambda: pages(tab) == {} and stored(tab) == [], timeout=15)
     other.close()
     context.close()
+
+
+# The card's controls and media line, measured: every box in CSS px.
+ABOVE = """stage => {
+  const box = el => el.getBoundingClientRect();
+  const at = sel => box(stage.querySelector(sel));
+  const status = at('.canvas-controls>[role=status]'), picker = at('input[type=file]');
+  const said = at('.markdown-media>span');
+  const remove = at('.markdown-media>button:not([hidden])');
+  const shared = (a, b) => a.top < b.bottom && b.top < a.bottom;
+  return {
+    above: at('.markdown-run iframe').top - box(stage).top,
+    one_row: shared(status, picker) && shared(said, remove),
+    targets: [...stage.querySelectorAll('button, input[type=file]')]
+      .filter(el => el.checkVisibility()).map(el => box(el).height),
+    wide: document.documentElement.scrollWidth,
+  };
+}"""
+
+
+@pytest.mark.parametrize("action,where", [(".dock", ".docked"), (".view", "#viewer")])
+def test_a_phone_leaves_the_page_its_height(
+    server,  # noqa: F811
+    browser,  # noqa: F811
+    page,  # noqa: F811
+    action,
+    where,
+):
+    # Published from a desktop tab: on a touch screen Enter adds a line.
+    media(page, server, big("a.mp4"))
+    ctx = browser.new_context(
+        viewport={"width": 412, "height": 892},
+        has_touch=True,
+        is_mobile=True,
+        storage_state=page.context.storage_state(),
+    )
+    pg = ctx.new_page()
+    pg.goto(page.url)
+    pg.locator(".acard " + action).tap()
+    if action == ".dock":  # a phone shows one pane: the view has its own tab
+        pg.locator(".canvas>.ptabs button", has_text="Report").tap()
+    stage = pg.locator(where + " .markdown-stage")
+    expect(stage.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    expect(stage.locator(".markdown-run iframe")).to_be_visible()
+    got = stage.evaluate(ABOVE)
+    assert got["one_row"], got
+    # Two rows of controls and one of media; on three and two it was over 200.
+    assert got["above"] <= 170, got
+    assert min(got["targets"]) >= 44, got
+    assert got["wide"] <= 412, got
+    # A narrower phone, or larger text: the media text wraps beside its button.
+    pg.set_viewport_size({"width": 360, "height": 800})
+    got = stage.evaluate(ABOVE)
+    assert got["one_row"], got
+    assert got["wide"] <= 360, got
+    ctx.close()

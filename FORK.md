@@ -8,7 +8,7 @@ lo que se instala en los servidores es una etiqueta suya: `udl-AAAA.MM.DD`.
   `upstream` = `syalia-srl/aegis`.
 - Base actual (desde 2026-12-31, `udl-2026.12.31`): `upstream/main` = `b6277ff9`
   (release 2.23.1), unida con un merge sobre la serie anterior (`3fe1ab31`).
-  Etiqueta actual: `udl-2027.01.02`, la misma base más las series H e I.
+  Etiqueta actual: `udl-2027.01.02.1`, la misma base más las series H e I.
   La versión de `pyproject.toml` es la de upstream: 2.23.1.
 - PRs a upstream, todos abiertos y todos dentro de `udl/deploy`: #1114
   `pool-attribution`, #1115 `pool-connection`, #1136 `fix/message-delta-context`,
