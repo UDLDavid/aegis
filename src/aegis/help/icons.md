@@ -103,6 +103,7 @@ The buttons of the session panel and the menus of a tab or a card.
 | `g-right` | Next file or page | a file card, the viewer, a browser pane |
 | `g-arrow` | Go there | menus, toasts from another session |
 | `g-close` | Close; an error in the transcript; a failed step; turn annotation off | buttons, the transcript, workflows, toasts, an image or PDF preview |
+| `g-more` | More: the rest of a Markdown page's controls | the Markdown card on a phone |
 | `g-menu` | The menu that holds the top bar's controls on a phone | the top bar on a phone |
 | `g-fleet` | Fleet | the menu on a phone |
 | `g-bell` | Notifications | the top bar |

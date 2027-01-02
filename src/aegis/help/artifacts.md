@@ -26,6 +26,13 @@ To update, prepare **all three files** and call `artifact_update` with
 the base revision. An older client must upgrade if it omits the revision or passes a markdown field. The draft is kept. On conflict, compare your files with the current
 snapshot and agree on the result before publishing against the new base.
 
+On a phone the card has one row of controls: **⋯**, one line of status and
+**Send to Agent**. **⋯** holds Interactive, Rich Edit, Source, the file to
+attach and **Delete media**. The line shows what matters now: a problem first
+(Offline, Conflict, a failed save), then **Media 43%** while clips arrive,
+**Queued** or **Send queued** while answers wait for the connection, **Ready
+offline** once every clip is here, and **Saved** otherwise.
+
 In the card, Interactive runs the JS file. Rich Edit and Source edit the
 same draft and save silently. A conflict displays both versions. Keep mine
 retries your draft against the version shown. Use published discards your
@@ -192,7 +199,8 @@ longer has the media until you publish the files again.
 ### What the person sees
 
 Opening the page with a connection downloads its clips, three at a time. A
-line under the toolbar says how it stands and how much room it takes:
+line under the toolbar says how it stands and how much room it takes (a phone
+shows it only from the deleted state down, and says the rest in its one row):
 
 | The line says | Meaning |
 |---|---|
@@ -218,7 +226,8 @@ Clips are deleted from the device by themselves:
   ago. This happens as another page starts to download, so with no connection
   nothing is deleted for room;
 - when the device is too full to keep an answer or a message you wrote;
-- when you press **Delete from this device**.
+- when you press **Delete from this device** (**Delete media** in **⋯** on a
+  phone).
 
 Deleted clips are not downloaded again until you press **Download again**.
 None of this ever deletes an answer.
