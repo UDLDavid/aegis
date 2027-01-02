@@ -31,6 +31,8 @@ def test_document_fills_pane_and_viewer(server, page):  # noqa: F811
         for mode in ("Interactive", "Source", "Rich Edit"):
             # A second click on Interactive captures state and replaces the
             # iframe asynchronously, even though the old frame is visible.
+            # A narrow window keeps these behind the ⋯ menu (#1312).
+            page.set_viewport_size({"width": 1720, "height": 720})
             button = stage.get_by_role("button", name=mode, exact=True)
             if button.get_attribute("aria-pressed") != "true":
                 button.click()

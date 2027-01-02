@@ -39,6 +39,14 @@ def candidate(root, claude):
     return srv
 
 
+def mode(pg, name):
+    """Choose a card mode; a phone keeps them behind the ⋯ menu."""
+    more = pg.locator(".markdown-more")
+    if more.is_visible():
+        more.click()
+    click(pg, name)
+
+
 @pytest.mark.parametrize("width", [1440, 390])
 def test_local_only(page, tmp_path, fake_claude, width):
     pg = page
@@ -71,14 +79,15 @@ def test_local_only(page, tmp_path, fake_claude, width):
         tool(pg, "send", n + 1, id=aid, revision=0)
         expect(form(pg)).to_have_value("2")
         form(pg).fill("4")
-        click(pg, "Rich Edit")
+        mode(pg, "Rich Edit")
         field = pg.locator(".markdown-stage .cm-content:visible")
         field.focus()
         pg.keyboard.press("Control+Home")
         pg.keyboard.press("End")
         pg.keyboard.insert_text(" report")
-        expect(pg.locator(".markdown-stage [role=status]")).to_have_text("Saved r2")
-        click(pg, "Interactive")
+        saved = "Saved r2" if width > 640 else "Saved"
+        expect(pg.locator(".markdown-stage [role=status]")).to_have_text(saved)
+        mode(pg, "Interactive")
         expect(form(pg)).to_have_value("4")
         click(pg, "Send to Agent")
         turns_done(pg, n + 2)

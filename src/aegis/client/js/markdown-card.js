@@ -1,6 +1,7 @@
 import { themeVars, unsentAnswers } from "./artifacts.js";
 import { artifactEditor } from "./artifact-editor.js";
 import { interactive } from "./artifact-runtime.js";
+import { icon } from "./glyphs.js";
 import { livePreview } from "./artifact-preview.js";
 import { openMedia } from "./markdown-media.js";
 import { closeQueue, openQueue } from "./markdown-queue.js";
@@ -14,6 +15,28 @@ const HELD = {
   saving: "Saving an edit to this page. The page runs again in a moment.",
 };
 const mb = (bytes) => (bytes < 10 * 1048576 ? (bytes / 1048576).toFixed(1) : String(Math.round(bytes / 1048576)));
+
+// On a phone the card has one row of controls: a menu, the one thing that
+// matters now, and Send (css/client.css hides the media line while it is
+// routine, since that row says it).
+const PHONE = "(max-width:640px)";
+
+// What that row says, from the status a wide card shows and the page's clips:
+// a problem first, then clips arriving, answers waiting to go, and clips ready.
+function nowLine(status, media) {
+  const clips = media?.status;
+  const idle = /^(Saved r\d+|Accepted)?$/.test(status);
+  if (status.startsWith("Send queued")) return "Send queued";
+  if (status.startsWith("On this device") || status.startsWith("Goes out")) return "Queued";
+  if (status.endsWith("no connection")) return "Offline";
+  if (!idle) return status;
+  if (clips?.total && clips.state === "waiting") return "Offline";
+  if (!navigator.onLine) return "Offline";
+  if (clips?.total && clips.state === "loading")
+    return `Media ${Math.floor((100 * clips.bytes) / clips.of)}%`;
+  if (status === "Accepted") return status;
+  return clips?.total && clips.state === "ready" ? "Ready offline" : "Saved";
+}
 
 // The line that says how the page's clips stand on this device and how much
 // room they take. Only its text and buttons change, so nothing around it moves.
@@ -33,6 +56,8 @@ function mediaLine() {
     const { state, done, total, bytes, of, held, failed } = media.status;
     line.hidden = !media.synced;
     if (!total) return false;
+    // A phone's row of controls already says these three.
+    line.classList.toggle("routine", ["loading", "waiting", "ready"].includes(state) && !failed.length);
     const progress = `Media: ${done} of ${total} · ${mb(bytes)} of ${mb(of)} MB`;
     const here = held ? ` · ${mb(held)} MB on this device` : "";
     let text = {
@@ -103,7 +128,7 @@ export async function mountMarkdown(stage, key, id, upload) {
     captures.set(request, fn);
     frame.contentWindow.postMessage({action:"capture", request}, "*");
     setTimeout(() => {
-      if (captures.delete(request)) status.textContent = "Capture failed. Try again.";
+      if (captures.delete(request)) say("Capture failed. Try again.");
     }, 3000);
   }
 
@@ -141,7 +166,7 @@ export async function mountMarkdown(stage, key, id, upload) {
     // Refuse to send or unmount if the host did not receive that exact value.
     if (["shortcut","captured"].includes(message.action) &&
         JSON.stringify(message.value) !== JSON.stringify(draft.state)) {
-      status.textContent = "State changed during capture. Try again.";
+      say("State changed during capture. Try again.");
       return;
     }
     if (message.action === "asset") {
@@ -182,6 +207,7 @@ export async function mountMarkdown(stage, key, id, upload) {
       if (!media) return;
       if (!clips.draw(media)) clips.line.remove();
       else if (!clips.line.isConnected) controls.after(clips.line);
+      drawNow();
     }, 250);
   }
   function give(name) {
@@ -246,7 +272,7 @@ export async function mountMarkdown(stage, key, id, upload) {
     tabs.hidden = mode !== "Source";
     edit.hidden = mode === "Interactive";
     run.hidden = !edit.hidden;
-    for (const b of controls.querySelectorAll("button"))
+    for (const b of modes)
       b.setAttribute("aria-pressed", b.textContent === mode);
     for (const b of tabs.children)
       b.setAttribute("aria-pressed", b.textContent === "artifact." + file);
@@ -267,6 +293,56 @@ export async function mountMarkdown(stage, key, id, upload) {
     }
   }, {capture:true, signal});
   controls.append(submit, status, picker);
+  // The phone's row: the same controls, most of them behind the menu.
+  const more = button("", () => openMenu(menu.hidden));
+  more.classList.add("markdown-more");
+  more.setAttribute("aria-label", "More");
+  more.append(icon("more"));
+  const now = document.createElement("span");
+  now.className = "markdown-now";
+  now.setAttribute("role", "status");
+  const menu = document.createElement("div");
+  menu.className = "markdown-menu";
+  const forget = button("Delete media", () => {
+    media?.remove();
+    openMenu(false);
+  });
+  const modes = [...controls.querySelectorAll("button")].filter(b => b !== submit);
+  function openMenu(open) {
+    menu.hidden = !open;
+    more.setAttribute("aria-expanded", open);
+    const clip = media?.status;
+    forget.hidden = !clip?.total || !(clip.held || ["loading", "waiting"].includes(clip.state));
+  }
+  function say(text) {
+    status.textContent = text;
+    drawNow();
+  }
+  function drawNow() {
+    const attached = model.attachment && "Attached: " + model.attachmentName;
+    const text = attached || nowLine(status.textContent, media);
+    if (now.textContent !== text) now.textContent = now.title = text;
+  }
+  const phone = matchMedia(PHONE);
+  function lay() {
+    openMenu(false);
+    if (phone.matches) {
+      menu.append(...modes, picker, forget);
+      controls.replaceChildren(more, now, submit, menu);
+    } else controls.replaceChildren(...modes, submit, status, picker);
+  }
+  lay();
+  phone.addEventListener("change", lay, {signal});
+  for (const type of ["online", "offline"]) window.addEventListener(type, drawNow, {signal});
+  for (const b of modes) b.addEventListener("click", () => openMenu(false), {signal});
+  picker.addEventListener("change", () => openMenu(false), {signal});
+  document.addEventListener("pointerdown", event => {
+    if (!menu.contains(event.target) && !more.contains(event.target)) openMenu(false);
+  }, {capture: true, signal});
+  // A tap inside the page's frame only shows here as the window losing focus.
+  window.addEventListener("blur", () => {
+    if (document.activeElement === frame) openMenu(false);
+  }, {signal});
   for (const file of Object.keys(draft.files))
     tabs.append(button("artifact."+file, () => show("Source", file)));
   // An agent update can arrive while a control has focus, or while a
@@ -309,6 +385,7 @@ export async function mountMarkdown(stage, key, id, upload) {
     const revision = Number(stage.dataset.published);
     if (revision > draft.revision && !model.conflict)
       status.textContent = "Published r"+revision+" · editing r"+draft.revision;
+    drawNow();
     if (newer() && !model.conflict && !draft.pending.length && !model.uploading && !model.attachment)
       notice.append(button("Load published", refresh));
     if (model.invalid || (model.error && draft.pending[0]?.nonce))

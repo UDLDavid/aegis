@@ -1797,34 +1797,24 @@ def test_a_page_closed_unseen_loses_its_clips_at_the_next_connect(server, browse
     context.close()
 
 
-# The card's controls and media line, measured: every box in CSS px.
+# The card's one row of controls on a phone, measured: every box in CSS px.
 ABOVE = """stage => {
   const box = el => el.getBoundingClientRect();
-  const at = sel => box(stage.querySelector(sel));
-  const status = at('.canvas-controls>[role=status]'), picker = at('input[type=file]');
-  const said = at('.markdown-media>span');
-  const remove = at('.markdown-media>button:not([hidden])');
-  const shared = (a, b) => a.top < b.bottom && b.top < a.bottom;
+  const row = [...stage.querySelector('.canvas-controls').children]
+    .filter(el => el.checkVisibility());
   return {
-    above: at('.markdown-run iframe').top - box(stage).top,
-    one_row: shared(status, picker) && shared(said, remove),
+    above: box(stage.querySelector('.markdown-run iframe, .markdown-edit:not([hidden])')).top\n      - box(stage).top,
+    row: row.map(el => el.className),
     targets: [...stage.querySelectorAll('button, input[type=file]')]
       .filter(el => el.checkVisibility()).map(el => box(el).height),
     wide: document.documentElement.scrollWidth,
   };
 }"""
+NOW = ".markdown-now"
 
 
-@pytest.mark.parametrize("action,where", [(".dock", ".docked"), (".view", "#viewer")])
-def test_a_phone_leaves_the_page_its_height(
-    server,  # noqa: F811
-    browser,  # noqa: F811
-    page,  # noqa: F811
-    action,
-    where,
-):
-    # Published from a desktop tab: on a touch screen Enter adds a line.
-    media(page, server, big("a.mp4"))
+def phone(browser, page, where, action):  # noqa: F811
+    """The page on screen, opened again in a phone's viewport."""
     ctx = browser.new_context(
         viewport={"width": 412, "height": 892},
         has_touch=True,
@@ -1836,18 +1826,79 @@ def test_a_phone_leaves_the_page_its_height(
     pg.locator(".acard " + action).tap()
     if action == ".dock":  # a phone shows one pane: the view has its own tab
         pg.locator(".canvas>.ptabs button", has_text="Report").tap()
-    stage = pg.locator(where + " .markdown-stage")
-    expect(stage.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    return ctx, pg, pg.locator(where + " .markdown-stage")
+
+
+@pytest.mark.parametrize("action,where", [(".dock", ".docked"), (".view", "#viewer")])
+def test_a_phone_has_one_row_of_controls(
+    server,  # noqa: F811
+    browser,  # noqa: F811
+    page,  # noqa: F811
+    action,
+    where,
+):
+    # Published from a desktop tab: on a touch screen Enter adds a line.
+    media(page, server, big("a.mp4"))
+    ctx, pg, stage = phone(browser, page, where, action)
+    now, more = stage.locator(NOW), stage.get_by_role("button", name="More")
+    expect(now).to_have_text("Ready offline", timeout=10_000)
+    expect(stage.locator(LINE)).to_be_hidden()
     expect(stage.locator(".markdown-run iframe")).to_be_visible()
     got = stage.evaluate(ABOVE)
-    assert got["one_row"], got
-    # Two rows of controls and one of media; on three and two it was over 200.
-    assert got["above"] <= 170, got
+    assert len(got["row"]) == 3, got  # the menu, what matters now, Send
+    assert got["above"] <= 70, got
     assert min(got["targets"]) >= 44, got
     assert got["wide"] <= 412, got
-    # A narrower phone, or larger text: the media text wraps beside its button.
-    pg.set_viewport_size({"width": 360, "height": 800})
+
+    rich = stage.get_by_role("button", name="Rich Edit")
+    expect(rich).to_be_hidden()
+    more.tap()
+    expect(rich).to_be_visible()
+    expect(stage.locator("input[type=file]")).to_be_visible()
     got = stage.evaluate(ABOVE)
-    assert got["one_row"], got
-    assert got["wide"] <= 360, got
+    assert min(got["targets"]) >= 44, got
+    stage.get_by_role("button", name="Source").tap()
+    expect(rich).to_be_hidden()
+    expect(stage.locator(".markdown-edit")).to_be_visible()
+
+    # A tap elsewhere closes the menu.
+    more.tap()
+    now.tap()
+    expect(rich).to_be_hidden()
+
+    more.tap()
+    stage.get_by_role("button", name="Delete media").tap()
+    expect(rich).to_be_hidden()
+    expect(stage.locator(LINE)).to_contain_text(DELETED)
+    expect(stage.get_by_role("button", name="Download again")).to_be_visible()
+
+    pg.set_viewport_size({"width": 360, "height": 800})
+    assert stage.evaluate(ABOVE)["wide"] <= 360
+    # Back to a wide window, the controls are all in sight again.
+    pg.set_viewport_size({"width": 1200, "height": 800})
+    expect(rich).to_be_visible()
+    expect(more).to_be_hidden()
+    ctx.close()
+
+
+def test_a_phone_says_how_much_media_has_arrived_and_when_it_is_offline(
+    server,  # noqa: F811
+    browser,  # noqa: F811
+    page,  # noqa: F811
+):
+    media(page, server, big("a.mp4", "b.mp4", "c.mp4", "d.mp4"))
+    ctx = browser.new_context(
+        viewport={"width": 412, "height": 892},
+        has_touch=True,
+        storage_state=page.context.storage_state(),
+    )
+    pg = ctx.new_page()
+    held = []
+    pg.route(re.compile(r".*/files/.*/[bcd]\.mp4"), lambda route: held.append(route))
+    pg.goto(page.url)
+    pg.locator(".acard .view").tap()
+    now = pg.locator("#viewer " + NOW)
+    expect(now).to_have_text("Media 25%", timeout=10_000)
+    ctx.set_offline(True)
+    expect(now).to_have_text("Offline")
     ctx.close()
