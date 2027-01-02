@@ -52,7 +52,7 @@ no connection).
 Videos, audio and images inside such a page play too, once its line says
 "Media on this device": open the page with a connection and let it finish
 before you leave. The device deletes them after your Send, after 7 days
-without opening the page, or to make room (see the artifacts page, Videos,
+without using the page, or to make room (see the artifacts page, Videos,
 audio and images in a page).
 
 Anything that needs the server is disabled offline: starting a session,

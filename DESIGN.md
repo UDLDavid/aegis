@@ -1973,8 +1973,10 @@ is handed a `Blob`, and makes its own `blob:` address, which is all
 
 Clips are a cache and answers are not, which the stores keep apart. The
 device deletes clips after an accepted Send with nothing else owed, when the
-page ends, after 7 days unopened, over 300 MB in all, longest unused first,
-and on the person's word; every one of these goes through `dropMedia`, which
+page ends (a page closed unseen is asked about with `markdown.read` as the
+server's sessions arrive), after 7 days unused, over 300 MB in all, longest
+unused first and only once the server answers a download, so that nothing goes
+that could not come back, and on the person's word; every one of these goes through `dropMedia`, which
 touches only `mdmedia` and `mdclips`, remembers why, and tells the other tabs.
 A device that will not take an answer or a message written offline deletes
 clips until it does.

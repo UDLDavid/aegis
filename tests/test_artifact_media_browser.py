@@ -1706,3 +1706,92 @@ def test_a_message_written_offline_takes_the_room_of_clips(server, page):  # noq
         % FULL_DEVICE,
     )
     assert got == {"text": ["one\n\ntwo"], "clips": [], "why": "space"}
+
+
+# -- Nothing is thrown away that cannot come back ----------------------------
+
+
+def test_a_page_opened_offline_takes_no_other_page_s_clips(server, browser):  # noqa: F811
+    context = browser.new_context()
+    context.route("**/files/**", lambda route: route.abort())
+    pg = context.new_page()
+    aid = media(pg, server, big("a.mp4"), css=CLIP_CSS)
+    expect(pg.locator(LINE)).to_contain_text(
+        "goes on when the connection is back", timeout=10_000
+    )
+    wait_for_device_copy(pg)
+    pg.wait_for_timeout(2500)  # the transcript's save
+    url = pg.url
+    pg.close()
+    server.stop()
+    context.unroute("**/files/**")
+    tab = context.new_page()
+    home_url = url.split("#")[0]
+    tab.goto(home_url)
+    # The other page fills the device: one more megabyte does not fit with it.
+    fake(tab, "old", 300 * MB, 2)
+    tab.goto(url)
+    expect(tab.locator(LINE)).to_contain_text(
+        "goes on when the connection is back", timeout=10_000
+    )
+    tab.wait_for_timeout(1000)
+    assert pages(tab)["old"] == ["", 300 * MB]
+    # The server answers: now the room can be made, and it is.
+    server.start()
+    expect(tab.locator(LINE)).to_contain_text(ON_DEVICE, timeout=30_000)
+    assert pages(tab) == {"old": ["space", 0], aid: ["", len(clip(1, MB))]}
+    context.close()
+
+
+USED = (
+    "async (id) => (await (await %s).mdMediaAll()).find((r) => r.id === id).used_at"
+    % STORE
+)
+# The tab goes behind another one and comes back.
+HIDE_AND_SHOW = """() => {
+  for (const hidden of [true, false]) {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    Object.defineProperty(document, 'visibilityState',
+      { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }
+}"""
+
+
+@pytest.mark.parametrize("how", ["the page asks for a clip", "the tab is seen again"])
+def test_a_page_left_open_for_days_is_still_in_use(server, page, how):  # noqa: F811
+    page.clock.install()
+    js = """document.querySelector("button").onclick = () => {
+      const v = document.createElement("video");
+      v.dataset.asset = "b.mp4";
+      document.body.append(v);
+    };"""
+    md = "<button>Add</button>\n\n" + videos("a.mp4")
+    clips = {"a.mp4": clip(1), "b.mp4": clip(2)}
+    aid = media(page, server, clips, md=md, js=js, css=CLIP_CSS)
+    expect(page.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    page.clock.fast_forward(8 * 86_400_000)
+    now = page.evaluate("Date.now()")
+    assert page.evaluate(USED, aid) < now - 7 * 86_400_000
+    if how == "the tab is seen again":
+        page.evaluate(HIDE_AND_SHOW)
+    else:
+        frame(page).get_by_role("button", name="Add").click()
+        plays(page, "b.mp4")
+    waits(page, lambda: page.evaluate(USED, aid) >= now)
+
+
+def test_a_page_closed_unseen_loses_its_clips_at_the_next_connect(server, browser):  # noqa: F811
+    context = browser.new_context()
+    pg = context.new_page()
+    aid = media(pg, server, {"a.mp4": clip(1)}, css=CLIP_CSS)
+    expect(pg.locator(LINE)).to_contain_text(ON_DEVICE, timeout=10_000)
+    other = elsewhere(browser, context, pg.url)
+    # This device is on the Fleet when the agent closes the page, and stays
+    # there: the card is never drawn closed here.
+    pg.close()
+    tool(other, "close", 3, id=aid)
+    tab = fleet(context, server)
+    waits(tab, lambda: pages(tab) == {} and stored(tab) == [], timeout=15)
+    other.close()
+    context.close()

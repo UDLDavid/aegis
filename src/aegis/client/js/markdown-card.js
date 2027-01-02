@@ -161,6 +161,9 @@ export async function mountMarkdown(stage, key, id, upload) {
   let media = null, listed, drawing = 0, stopListening;
   const clips = mediaLine();
   const asked = new Set(); // names this frame asked for
+  document.addEventListener("visibilitychange", () => {
+    if (stage.isConnected) media?.used();
+  }, {signal});
   signal.addEventListener("abort", () => {
     stopListening?.();
     clearTimeout(drawing);

@@ -16,10 +16,15 @@
 //
 // The clips go by themselves: after a Send the server accepted, when the page is
 // closed or its session archived (artifacts.js says both), after KEEP_MS
-// without opening the page (sweepMedia, once per page load, before the first
+// without using the page (sweepMedia, once per page load, before the first
 // download), and, over KEEP_BYTES in all, those of the pages used longest ago,
-// before a page downloads. All of them go through dropMedia, and none of them
-// can reach an answer. The page on screen keeps playing what its frame holds.
+// once the server answers a download of another page: never before, or a device
+// with no connection would lose clips it cannot get back, for ones it cannot
+// get. All of them go through dropMedia, and none of them can reach an answer.
+// The page on screen keeps playing what its frame holds.
+//
+// A page is used when it is opened, asks for a clip, or is on a screen that is
+// hidden or seen again (markdown-card.js): a tab can stay open for days.
 //
 // Another tab can hold a newer list of the page, or have forgotten the page: a
 // clip that arrives and is no longer asked for is left out until the row is
@@ -40,13 +45,14 @@
 
 import {
   mdClipGet, mdClipPut, mdClipsFor, mdMediaAgain, mdMediaAll, mdMediaDrop, mdMediaGet, mdMediaOpen,
-  mdMediaSweep,
+  mdMediaSweep, mdMediaUsed,
 } from "./devicestore.js";
 
 const LANES = 3;
 const STALL_MS = 30000;
 const RETRY_MS = 15000;
 const DAMAGED_TRIES = 3;
+const USED_MS = 60000; // how often a use is written
 export const KEEP_MS = 7 * 24 * 3600 * 1000;
 export const KEEP_BYTES = 300 * 1024 * 1024;
 // The one shape /files and /via serve: a linked server's list is not trusted to
@@ -149,6 +155,7 @@ class Media {
   #failed = new Set(); // did not arrive whole: waits for the next round
   #unwanted = new Set(); // not in the page's row any more: a newer list's tab knows
   #round = { over: false }; // of the download under way
+  #used = 0; // when the device was last told of a use
   #retry = 0; // the timer of that round
   #damaged = new Map(); // fingerprint -> times it arrived damaged
   #cooling = new Map(); // fingerprint -> the timer of its wait
@@ -174,6 +181,7 @@ class Media {
     this.#read = assets;
     this.#revision = revision;
     this.#shown = held;
+    this.#used = Date.now(); // the sync writes it
     this.#take(assets);
     if (!this.#keeps) {
       this.#keeps = true; // the device may have room by now
@@ -237,6 +245,7 @@ class Media {
   // when it is here, which for a deleted one is after the person asks; null for
   // a name the page does not list or a clip the server no longer has.
   take(name) {
+    this.used();
     return this.#ready.then(() => this.#taken(name)); // the row may name more
   }
 
@@ -250,6 +259,13 @@ class Media {
       this.#waiters.set(sha, [...(this.#waiters.get(sha) ?? []), give]);
       this.#serve(sha);
     });
+  }
+
+  // The person is on the page still.
+  used() {
+    if (Date.now() - this.#used < USED_MS) return;
+    this.#used = Date.now();
+    mdMediaUsed(this.key, this.id);
   }
 
   // The frame could not play what it was given.
@@ -454,7 +470,6 @@ class Media {
         this.#gone = new Set(row.gone);
         this.why = row.why;
         await this.#list();
-        await this.#room();
       }
       this.#changed();
       await Promise.all(Array.from({ length: LANES }, () => lane(round)));
@@ -475,8 +490,8 @@ class Media {
       );
   }
 
-  // Before downloading: the pages used longest ago give up their clips until
-  // what this one wants fits with what the others hold.
+  // Once a round, before its first clip is stored: the pages used longest ago
+  // give up their clips until what this one wants fits with what they hold.
   async #room() {
     const others = (await mdMediaAll()).filter((row) => row.page !== this.page && row.bytes);
     let total = others.reduce((sum, row) => sum + row.bytes, 0);
@@ -508,6 +523,8 @@ class Media {
         return;
       }
       if (!reply.ok) throw new Error(`${reply.status} for ${name}`);
+      // The server has this one: now other pages may make room for the page.
+      if (this.#keeps) await (this.#round.room ??= this.#room());
       const chunks = [];
       const reader = reply.body.getReader();
       for (let read; !(read = await reader.read()).done; ) {

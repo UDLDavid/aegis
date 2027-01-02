@@ -447,6 +447,13 @@ export async function mdMediaDrop(key, id, why) {
   });
 }
 
+// The page was used without being opened anew.
+export const mdMediaUsed = (key, id) => {
+  const page = pageKey(key, id);
+  return committed((media) =>
+    then(media.get(page), (row) => row && media.put({ ...row, used_at: Date.now() }, page)));
+};
+
 // The person asks for the deleted clips again.
 export const mdMediaAgain = (key, id) => {
   const page = pageKey(key, id);

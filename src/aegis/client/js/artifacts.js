@@ -616,11 +616,19 @@ export async function flushMarkdown(own = () => true) {
 }
 
 // The sessions `own` accepts that `has` does not are archived or deleted, and
-// the server has deleted their pages' files: the clips here go too.
+// the server has deleted their pages' files: the clips here go too. So do those
+// of a page closed while no screen here drew its card: each one with clips
+// stored is asked about, which is few (KEEP_BYTES).
 export async function sessionsChanged(own, has) {
-  for (const { key, id } of await mdMediaAll())
-    if (own(key) && !has(key)) await dropMedia(key, id, null);
+  for (const { key, id, bytes } of await mdMediaAll()) {
+    if (!own(key)) continue;
+    if (has(key) && !(bytes && (await closed(key, id)))) continue;
+    await dropMedia(key, id, null);
+  }
 }
+
+const closed = (key, id) =>
+  call("markdown.read", { artifact_id: id }, key).then((page) => page.closed, () => false);
 
 // A page's card drawn closed: its clips go.
 export function forgetMedia(id, key = keyNow()) {

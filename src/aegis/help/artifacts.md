@@ -201,10 +201,13 @@ Clips are deleted from the device by themselves:
 - when the server accepts your **Send to Agent** and nothing of the page is
   waiting, so send when you have finished watching: to watch again you
   download again. The page on screen goes on playing what it has loaded;
-- when the page is closed or its session archived;
-- after 7 days without opening the page;
-- when the clips of all pages pass 300 MB, those of the page opened longest
-  ago;
+- when the page is closed or its session archived: at once on a screen that
+  shows it, else the next time aegis connects;
+- after 7 days without using the page: opening it, playing its clips and
+  going back to it all count, with or without a connection;
+- when the clips of all pages pass 300 MB, those of the page used longest
+  ago. This happens as another page starts to download, so with no connection
+  nothing is deleted for room;
 - when the device is too full to keep an answer or a message you wrote;
 - when you press **Delete from this device**.
 

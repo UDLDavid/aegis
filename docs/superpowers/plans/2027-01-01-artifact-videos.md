@@ -544,6 +544,12 @@ Expected: all pass.
 - **`test_real_claude_publishes_a_clip`, like every live case here, needs a signed-in claude,** which `tests/conftest.py` hides: on the VPS it was run once with `CLAUDE_CONFIG_DIR` removed for the run.
 - **The rehearsal ran `aegis serve` straight from the worktree** with the fake claude publishing, not through `aegis-dev`, and covered both real pages: 40 of 40 and 46 of 46 clips played with the server stopped and the browser reopened, and all 27 answers of each arrived on return.
 
+## Departures found in review
+
+- **The space rule runs once the server answers a clip of the round,** not at its start: offline it deleted another page's clips for ones that could not come.
+- **A use is not only an opening.** `take` and any change of the screen's visibility write `used_at`, at most once a minute (`mdMediaUsed`): a tab left open for a week looked unused to the sweep of a reload or of another tab.
+- **A page closed unseen is asked about** with `markdown.read` when its server's sessions arrive (`sessionsChanged`), for each page with clips stored.
+
 ## Left out on purpose
 
 - **Resuming inside a clip.** A cut clip starts again; the spec resumes per clip.
